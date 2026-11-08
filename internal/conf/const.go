@@ -275,4 +275,5 @@ const (
 	ThumbnailBaseURLKey
 	KeepStreamKey
 	DownloadProxyKey
+	RemovePermanentlyKey
 )
