@@ -62,8 +62,3 @@ jobs:
       - name: WebDAV dead-props transaction regression (race)
         shell: bash
         run: go test -race ./server/webdav/ -run 'TestRemoveResourceWithDeadProps' -count=1 -timeout 10m
-
-      # SQLite DSN 必须带上 busy_timeout / txlock，且参数不重复。
-      - name: SQLite DSN params test
-        shell: bash
-        run: go test ./internal/bootstrap/ -run 'TestOpenSQLiteDSNParams' -count=1 -timeout 5m

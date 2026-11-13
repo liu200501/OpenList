@@ -3,26 +3,16 @@
 package bootstrap
 
 import (
-	"strings"
-
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
 func openSQLite(dsn string) gorm.Dialector {
-	return sqlite.Open(buildSQLiteDSN(dsn))
-}
-
-// buildSQLiteDSN 为 modernc/sqlite（glebarez 底层）补充并发写相关参数。
-// _pragma 传 PRAGMA：busy_timeout 让并发写在遇锁时等待而非立刻 SQLITE_BUSY；
-// _txlock=immediate 让事务开始即取写锁，避免读事务升级写锁时与其它写互锁。
-func buildSQLiteDSN(dsn string) string {
-	if strings.Contains(dsn, "busy_timeout") {
-		return dsn
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	return dsn + sep + "_pragma=busy_timeout(5000)&_txlock=immediate"
+	// glebarez/go-sqlite only understands "_pragma=" parameters; the mattn style
+	// "_journal=", "_busy_timeout=" ones are silently ignored, which left the
+	// database in rollback-journal mode with the driver default 5s busy timeout.
+	// Readers and the single writer then block each other, so concurrent saves
+	// (e.g. a rotated 115 Open refresh token) fail with SQLITE_BUSY.
+	return sqlite.Open(appendDSNParams(dsn,
+		"_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)"))
 }
