@@ -172,9 +172,9 @@ var liveProps = map[xml.Name]struct {
 // TODO(nigeltao) merge props and allprop?
 
 // Props returns the status of the properties named pnames for resource name.
-func props(tx *gorm.DB, ctx context.Context, ls LockSystem, name string, fi model.Obj, pnames []xml.Name) ([]Propstat, error) {
+func props(ctx context.Context, ls LockSystem, name string, fi model.Obj, pnames []xml.Name) ([]Propstat, error) {
 	isDir := fi.IsDir()
-	deadProps, err := getDeadProps(tx, name)
+	deadProps, err := getDeadProps(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -199,9 +199,9 @@ func props(tx *gorm.DB, ctx context.Context, ls LockSystem, name string, fi mode
 }
 
 // Propnames returns the property names defined for resource name.
-func propnames(tx *gorm.DB, name string, fi model.Obj) ([]xml.Name, error) {
+func propnames(ctx context.Context, name string, fi model.Obj) ([]xml.Name, error) {
 	isDir := fi.IsDir()
-	deadProps, err := getDeadProps(tx, name)
+	deadProps, err := getDeadProps(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -218,8 +218,8 @@ func propnames(tx *gorm.DB, name string, fi model.Obj) ([]xml.Name, error) {
 }
 
 // Allprop returns the properties defined for resource name and the properties named in include.
-func allprop(tx *gorm.DB, ctx context.Context, ls LockSystem, name string, fi model.Obj, include []xml.Name) ([]Propstat, error) {
-	pnames, err := propnames(tx, name, fi)
+func allprop(ctx context.Context, ls LockSystem, name string, fi model.Obj, include []xml.Name) ([]Propstat, error) {
+	pnames, err := propnames(ctx, name, fi)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +232,7 @@ func allprop(tx *gorm.DB, ctx context.Context, ls LockSystem, name string, fi mo
 			pnames = append(pnames, pn)
 		}
 	}
-	return props(tx, ctx, ls, name, fi, pnames)
+	return props(ctx, ls, name, fi, pnames)
 }
 
 // Patch patches the properties of resource name.
@@ -306,12 +306,16 @@ loop:
 	return []Propstat{pstat}, nil
 }
 
-func getDeadProps(tx *gorm.DB, path string) (map[xml.Name]Property, error) {
-	var rows []model.WebDAVProperty
-	if tx == nil {
-		return nil, errors.New("webdav property transaction is not initialized")
+func getDeadProps(ctx context.Context, path string) (map[xml.Name]Property, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := tx.Where("path = ?", path).Find(&rows).Error; err != nil {
+	database := db.GetDb()
+	if database == nil {
+		return nil, errors.New("webdav property database is not initialized")
+	}
+	var rows []model.WebDAVProperty
+	if err := database.WithContext(ctx).Where("path = ?", path).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	props := make(map[xml.Name]Property, len(rows))
@@ -326,20 +330,30 @@ func getDeadProps(tx *gorm.DB, path string) (map[xml.Name]Property, error) {
 }
 
 func withDeadPropsTransaction(ctx context.Context, fn func(*gorm.DB) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	database := db.GetDb()
 	if database == nil {
 		return errors.New("webdav property database is not initialized")
 	}
-	// GORM 的 Transaction 会在回调返回时自动 Commit/Rollback（含 panic 恢复）。
-	// 不要再对已结束的 tx 手动 Rollback：那既无意义，又可能在事务状态异常时
-	// 进一步破坏连接状态。回调 fn 必须只操作传入的 tx，绝不能调用会自行开启
-	// 新事务的全局 db 写操作（见 removeResourceWithDeadProps / runDeadPropsFileMutation）。
-	return database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// BEGIN/ROLLBACK 使用不带 ctx 的句柄（database.Transaction），只给实际查询加 ctx，
+	// 这样 ctx 取消时 ROLLBACK 仍能执行，避免把开着事务的连接还回连接池
+	// （pool poisoning → "cannot start a transaction within a transaction"）。
+	// 另外 fn 只能操作传入的 tx，绝不能调用会自行开启新事务的全局 db 写操作
+	// （见 removeResourceWithDeadProps / runDeadPropsFileMutation）。
+	return database.Transaction(func(tx *gorm.DB) error {
 		var probe int
-		if err := tx.Raw("SELECT 1").Scan(&probe).Error; err != nil {
+		if err := tx.WithContext(ctx).Raw("SELECT 1").Scan(&probe).Error; err != nil {
 			return err
 		}
-		return fn(tx)
+		if err := fn(tx.WithContext(ctx)); err != nil {
+			return err
+		}
+		return ctx.Err()
 	})
 }
 
