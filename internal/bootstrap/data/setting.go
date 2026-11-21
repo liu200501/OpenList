@@ -34,6 +34,14 @@ func initSettings() {
 	}
 	settingMap := map[string]*model.SettingItem{}
 	for _, v := range settings {
+		// 清理上一轮遗留的全局转码开关：已改为播放端齿轮开关，数据库里的旧记录要彻底删除，
+		// 否则会被标记 DEPRECATED 后继续显示在管理页（带删除图标），造成"旧开关残留"。
+		if v.Key == "transcode_video_enabled" || v.Key == "transcode_audio_enabled" {
+			if err := db.DeleteSettingItemByKey(v.Key); err != nil {
+				utils.Log.Errorf("failed delete deprecated transcode setting %s: %+v", v.Key, err)
+			}
+			continue
+		}
 		if v.Key == "" {
 			err := db.DeleteSettingItemByKey(v.Key)
 			if err != nil {
