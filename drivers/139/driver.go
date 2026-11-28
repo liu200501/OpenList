@@ -256,8 +256,8 @@ func (d *Yun139) Link(ctx context.Context, file model.Obj, args model.LinkArgs) 
 	if err != nil {
 		return nil, err
 	}
-
-	link := &model.Link{URL: url}
+	// 用 newLink 附带 presigned URL 的过期时间，避免链接缓存返回过期签名。
+	link := newLink(url)
 
 	// ============================================================
 	// ★ 视频文件额外取时长，写入 Header 透传到 /api/fs/get

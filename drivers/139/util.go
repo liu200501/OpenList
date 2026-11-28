@@ -770,6 +770,28 @@ func (d *Yun139) shareGetObj(reqPath string) (model.Obj, error) {
 	return currentObj, nil
 }
 
+// 139 download URLs are short-lived presigned links (personal OBS URLs
+// declare 15 minutes via X-Amz-Expires). Cache them no longer than the
+// declared lifetime so the link cache never serves expired signatures.
+const defaultLinkExpiration = 14 * time.Minute
+
+func linkExpiration(u string) *time.Duration {
+	ttl := defaultLinkExpiration
+	if parsed, err := url.Parse(u); err == nil {
+		q := parsed.Query()
+		if signed, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date")); err == nil {
+			if seconds, err := strconv.ParseInt(q.Get("X-Amz-Expires"), 10, 64); err == nil && seconds > 0 {
+				ttl = time.Until(signed.Add(time.Duration(seconds) * time.Second)) - time.Minute
+			}
+		}
+	}
+	return &ttl
+}
+
+func newLink(u string) *model.Link {
+	return &model.Link{URL: u, Expiration: linkExpiration(u)}
+}
+
 // parseShareExtDuration 解析分享盘详情 extInfo.duration（字符串秒）。
 // 空值表示接口未下发，不记日志；非法值记 Debug 后返回 0。
 func parseShareExtDuration(raw string) float64 {
@@ -812,10 +834,13 @@ func (d *Yun139) shareGetLinkWithRef(ref shareRef, coID, linkType, cacheKey stri
 			resp.Data.ContentInfo.ExtInfo.Duration, coID)
 	}
 	// 所有返回路径统一带 X-Video-Duration，供 /api/fs/get 透传到 header。
+	// 用 newLink 构造，附带 presigned URL 过期时间，避免链接缓存返回过期签名。
 	makeLink := func(u string) *model.Link {
-		link := &model.Link{URL: u}
+		link := newLink(u)
 		if dur > 0 {
-			link.Header = http.Header{}
+			if link.Header == nil {
+				link.Header = http.Header{}
+			}
 			link.Header.Set("X-Video-Duration", strconv.FormatFloat(dur, 'f', -1, 64))
 		}
 		return link
