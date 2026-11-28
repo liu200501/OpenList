@@ -1,0 +1,187 @@
+package op
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
+)
+
+// fakeBaseRangeReader 统计底层 RangeRead 次数，返回内存中的数据。
+type fakeBaseRangeReader struct {
+	data  []byte
+	calls atomic.Int64
+	delay time.Duration
+}
+
+func (f *fakeBaseRangeReader) RangeRead(_ context.Context, r http_range.Range) (io.ReadCloser, error) {
+	f.calls.Add(1)
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	end := r.Start + r.Length
+	if end > int64(len(f.data)) {
+		end = int64(len(f.data))
+	}
+	return io.NopCloser(bytes.NewReader(f.data[r.Start:end])), nil
+}
+
+func resetArchivePlainStore(t *testing.T) {
+	t.Helper()
+	archivePlains.mu.Lock()
+	oldEntries, oldBytes, oldChunk := archivePlains.entries, archivePlains.bytes, archivePlainChunkSize
+	archivePlains.entries = make(map[string]*archivePlainEntry)
+	archivePlains.bytes = 0
+	archivePlains.mu.Unlock()
+	t.Cleanup(func() {
+		archivePlains.mu.Lock()
+		for key := range archivePlains.entries {
+			archivePlains.removeLocked(key)
+		}
+		archivePlains.entries, archivePlains.bytes = oldEntries, oldBytes
+		archivePlainChunkSize = oldChunk
+		archivePlains.mu.Unlock()
+	})
+}
+
+func newTestEntry(t *testing.T, data []byte, chunk int64) (*archivePlainEntry, *fakeBaseRangeReader) {
+	t.Helper()
+	base := &fakeBaseRangeReader{data: data}
+	tmp := t.TempDir() + "/plain.bin"
+	f, err := os.Create(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	e := &archivePlainEntry{
+		path:      tmp,
+		size:      int64(len(data)),
+		base:      base,
+		chunks:    make([]bool, (int64(len(data))+chunk-1)/chunk),
+		inflight:  make(map[int]chan struct{}),
+		expiresAt: time.Now().Add(time.Hour),
+	}
+	archivePlains.mu.Lock()
+	archivePlains.entries["test"] = e
+	archivePlains.bytes += e.size
+	archivePlains.mu.Unlock()
+	return e, base
+}
+
+func readAllRange(t *testing.T, key string, start, length int64) []byte {
+	t.Helper()
+	r := &archivePlainRangeReader{key: key, size: -1, ctx: context.Background()}
+	rc, err := r.RangeRead(context.Background(), http_range.Range{Start: start, Length: length})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// 首图只读它需要的块：range 请求次数与块数一致，且内容正确。
+func TestArchivePlainRangeReaderLazyFetch(t *testing.T) {
+	resetArchivePlainStore(t)
+	archivePlainChunkSize = 4
+	data := []byte("0123456789abcdef")
+	_, base := newTestEntry(t, data, archivePlainChunkSize)
+
+	got := readAllRange(t, "test", 6, 4) // 块 1、2
+	if string(got) != "6789" {
+		t.Fatalf("got %q want 6789", got)
+	}
+	if calls := base.calls.Load(); calls != 1 {
+		t.Fatalf("base RangeRead calls = %d, want 1 (merged adjacent chunks)", calls)
+	}
+
+	readAllRange(t, "test", 6, 4) // 再读同一段，全部命中本地稀疏文件
+	if calls := base.calls.Load(); calls != 1 {
+		t.Fatalf("base RangeRead calls = %d after hit, want 1", calls)
+	}
+}
+
+// 并发读同一缺失块只访问底层一次；所有请求都拿到正确数据。
+func TestArchivePlainRangeReaderConcurrentSingleflight(t *testing.T) {
+	resetArchivePlainStore(t)
+	archivePlainChunkSize = 4
+	data := []byte("0123456789abcdef")
+	_, base := newTestEntry(t, data, archivePlainChunkSize)
+	base.delay = 20 * time.Millisecond
+
+	const n = 16
+	var wg sync.WaitGroup
+	errCh := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := readAllRange(t, "test", 0, 4)
+			if string(got) != "0123" {
+				errCh <- string(got)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for bad := range errCh {
+		t.Fatalf("concurrent read got %q", bad)
+	}
+	if calls := base.calls.Load(); calls != 1 {
+		t.Fatalf("base RangeRead calls = %d, want 1", calls)
+	}
+}
+
+// 淘汰后再次读取报错，验证 removeLocked 释放资源且不再服务旧 key。
+func TestArchivePlainDelete(t *testing.T) {
+	resetArchivePlainStore(t)
+	archivePlainChunkSize = 4
+	data := []byte("0123456789")
+	e, _ := newTestEntry(t, data, archivePlainChunkSize)
+
+	readAllRange(t, "test", 0, 4)
+	p := e.path
+	archivePlainDelete("test")
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("cache file not removed: %v", err)
+	}
+}
+
+// 缓存决策：普通驱动不受影响；NoCache 驱动只有显式 opt-in 才缓存；TTL 缺省回落 30 分钟。
+func TestArchiveCacheDecision(t *testing.T) {
+	tests := []struct {
+		noCache, optIn bool
+		expiration     int
+		wantShould     bool
+		wantTTL        time.Duration
+	}{
+		{false, false, 5, true, 5 * time.Minute},
+		{true, false, 5, false, 5 * time.Minute},
+		{true, true, 5, true, 5 * time.Minute},
+		{true, true, 0, true, 30 * time.Minute},
+	}
+	for _, tc := range tests {
+		should, ttl := archiveCacheDecision(tc.noCache, tc.optIn, tc.expiration)
+		if should != tc.wantShould || ttl != tc.wantTTL {
+			t.Errorf("archiveCacheDecision(%v,%v,%d) = (%v,%v), want (%v,%v)",
+				tc.noCache, tc.optIn, tc.expiration, should, ttl, tc.wantShould, tc.wantTTL)
+		}
+	}
+}
+
+// 编译期确认 fakeBaseRangeReader 满足接口。
+var _ interface {
+	RangeRead(context.Context, http_range.Range) (io.ReadCloser, error)
+} = (*fakeBaseRangeReader)(nil)

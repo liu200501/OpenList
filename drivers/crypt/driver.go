@@ -194,6 +194,13 @@ func (a Addition) GetRootPath() string {
 	return a.RemotePath
 }
 
+// CacheArchiveMetaList 让归档 meta/list 缓存独立于 crypt 的 NoCache 配置：
+// NoCache 只是为了普通目录列表直连源站、避免密文目录状态陈旧；
+// 而解析 crypt 压缩包（远端 Range + 解密 + 读中央目录）非常昂贵，值得单独缓存。
+func (d *Crypt) CacheArchiveMetaList() bool {
+	return true
+}
+
 func (d *Crypt) Get(ctx context.Context, path string) (model.Obj, error) {
 	firstTryIsFolder, secondTry := guessPath(path)
 	remoteFullPath := stdpath.Join(d.RemotePath, d.encryptPath(path, firstTryIsFolder))

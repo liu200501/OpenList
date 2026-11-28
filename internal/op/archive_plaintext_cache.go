@@ -1,0 +1,467 @@
+package op
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	log "github.com/sirupsen/logrus"
+)
+
+// 归档明文块缓存：解决 crypt + 远端盘上「同一压缩包里翻页查看多张图片」时，
+// 每张图都要重新下载密文、重新解密、重新读中央目录的问题。
+//
+// 与单图解压缓存（extract_cache.go）分工：
+//   - 本缓存保存压缩包本身的明文字节，按固定块惰性拉取，首图只付它真正读到的块；
+//   - 单图缓存保存解压出来的单张图片。
+//
+// 首图只拉中央目录 + 图片所在块，不会因缓存变慢；翻页时中央目录与重叠块直接命中
+// 本地稀疏文件，预加载的多张图通过 per-chunk singleflight 合并，只有一个请求访问远端。
+const (
+	archivePlainTTL        = 30 * time.Minute
+	archivePlainSweepEvery = time.Minute
+	archivePlainPrefix     = "openlist-archive-"
+)
+
+var (
+	// 块大小与容量上限用变量，方便单测用小数值覆盖。
+	archivePlainChunkSize int64 = 1 << 20               // 1 MiB
+	archivePlainMaxBytes  int64 = 2 * 1024 * 1024 * 1024 // 2 GiB
+	// 单个压缩包超过该大小不建明文块缓存（稀疏文件占用大、收益下降），
+	// 退回原有「单图解压缓存」链路。
+	archivePlainMaxFileSize int64 = 512 * 1024 * 1024 // 512 MiB
+)
+
+type archivePlainEntry struct {
+	path      string
+	size      int64
+	base      model.RangeReaderIF // 底层（已解密）range reader
+	link      *model.Link         // 底层 link，淘汰时释放其引用
+	chunks    []bool              // 受 archivePlains.mu 保护
+	inflight  map[int]chan struct{}
+	readers   int
+	createdAt time.Time
+	expiresAt time.Time
+}
+
+type archivePlainStore struct {
+	mu      sync.Mutex
+	entries map[string]*archivePlainEntry
+	bytes   int64
+	started bool
+}
+
+var archivePlains = archivePlainStore{entries: make(map[string]*archivePlainEntry)}
+
+// archivePlainKey 用挂载路径 + 归档路径 + 大小 + mtime 做身份，压缩包被替换会自动失效。
+func archivePlainKey(storage driver.Driver, path string, obj model.Obj) string {
+	identity := storage.GetStorage().MountPath + "|" + utils.FixAndCleanPath(path) + "|" +
+		strconv.FormatInt(obj.GetSize(), 10) + "|" + strconv.FormatInt(obj.ModTime().UnixNano(), 10)
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+// archiveCacheDecision 判断归档 meta/list 是否独立缓存（不受 driver 的 NoCache 影响）。
+// crypt 为保证普通目录直连源站而设置 NoCache=true，但解析一次 crypt 压缩包很贵，
+// 因此 crypt 通过 CacheArchiveMetaList() 单独放行归档缓存。
+func archiveCacheDecision(noCache, optIn bool, expirationMin int) (bool, time.Duration) {
+	should := !noCache || optIn
+	ttl := time.Minute * time.Duration(expirationMin)
+	if should && optIn && ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	return should, ttl
+}
+
+func shouldCacheArchive(storage driver.Driver) bool {
+	optIn := false
+	if r, ok := storage.(interface{ CacheArchiveMetaList() bool }); ok {
+		optIn = r.CacheArchiveMetaList()
+	}
+	should, _ := archiveCacheDecision(storage.Config().NoCache, optIn,
+		storage.GetStorage().CacheExpiration)
+	return should
+}
+
+func archiveCacheTTL(storage driver.Driver) time.Duration {
+	optIn := false
+	if r, ok := storage.(interface{ CacheArchiveMetaList() bool }); ok {
+		optIn = r.CacheArchiveMetaList()
+	}
+	_, ttl := archiveCacheDecision(storage.Config().NoCache, optIn,
+		storage.GetStorage().CacheExpiration)
+	return ttl
+}
+
+// wrapArchiveLink 把底层 Link 包一层明文块缓存，再交给 archive 工具。
+// 底层 Link 的所有权转交给缓存条目（条目淘汰时 Close），每个请求返回的新 Link
+// 不持有任何资源，因此请求结束关闭它不会影响其它请求共享的明文文件。
+//
+// 有过期时间的 Link 不走本缓存：过期后底层资源可能已被回收，无法长期持有。
+func wrapArchiveLink(ctx context.Context, storage driver.Driver, path string,
+	obj model.Obj, l *model.Link) (*model.Link, error) {
+	// 只缓存驱动自带 RangeReader 的链路（crypt、139 等增强驱动）。
+	// 纯 URL 直链走 HTTP 缓存即可，套本地稀疏文件反而占用磁盘、无额外收益。
+	if l == nil || l.Expiration != nil || l.RangeReader == nil {
+		return l, nil
+	}
+	size := l.ContentLength
+	if size <= 0 {
+		size = obj.GetSize()
+	}
+	if size <= 0 || size > archivePlainMaxFileSize {
+		return l, nil // 大小未知/超大包，退回原链路（单图缓存仍生效）
+	}
+	key := archivePlainKey(storage, path, obj)
+
+	archivePlains.mu.Lock()
+	_, exists := archivePlains.entries[key]
+	archivePlains.mu.Unlock()
+	if exists {
+		// 已有缓存，不需要底层 reader；但本次从 op.Link 拿到的一次引用仍须归还。
+		_ = l.Close()
+	} else {
+		base, err := stream.GetRangeReaderFromLink(size, l)
+		if err != nil {
+			_ = l.Close()
+			return nil, err
+		}
+		archivePlains.startSweeper()
+		// create 成功时接管 l 的引用（条目淘汰时 Close）；失败时由 create 归还。
+		if err := archivePlains.create(key, size, base, l); err != nil {
+			return nil, err
+		}
+	}
+	// 返回的新 Link 不持有共享缓存资源，请求结束时关闭它是安全的。
+	rr := &archivePlainRangeReader{key: key, size: size, ctx: ctx}
+	return &model.Link{RangeReader: rr, ContentLength: size}, nil
+}
+
+// create 在缓存中建立条目。若并发下别人已建立，则丢弃本次传入的 base/link。
+func (s *archivePlainStore) create(key string, size int64, base model.RangeReaderIF, link *model.Link) error {
+	tmpDir := ""
+	if conf.Conf != nil {
+		tmpDir = conf.Conf.TempDir
+	}
+	f, err := os.CreateTemp(tmpDir, archivePlainPrefix)
+	if err != nil {
+		_ = link.Close()
+		return err
+	}
+	tmpPath := f.Name()
+	if err := f.Truncate(size); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		_ = link.Close()
+		return err
+	}
+	_ = f.Close()
+
+	now := time.Now()
+	entry := &archivePlainEntry{
+		path:      tmpPath,
+		size:      size,
+		base:      base,
+		link:      link,
+		chunks:    make([]bool, (size+archivePlainChunkSize-1)/archivePlainChunkSize),
+		inflight:  make(map[int]chan struct{}),
+		createdAt: now,
+		expiresAt: now.Add(archivePlainTTL),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.entries[key]; ok {
+		_ = os.Remove(tmpPath)
+		_ = link.Close()
+		return nil
+	}
+	s.entries[key] = entry
+	s.bytes += size
+	s.enforceLimitLocked(key)
+	return nil
+}
+
+func (s *archivePlainStore) startSweeper() {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+	go func() {
+		ticker := time.NewTicker(archivePlainSweepEvery)
+		defer ticker.Stop()
+		for range ticker.C {
+			s.sweep()
+		}
+	}()
+}
+
+func (s *archivePlainStore) sweep() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for key, e := range s.entries {
+		if now.After(e.expiresAt) && e.readers == 0 && len(e.inflight) == 0 {
+			s.removeLocked(key)
+		}
+	}
+}
+
+// removeLocked 调用方必须持有 s.mu。
+func (s *archivePlainStore) removeLocked(key string) {
+	e, ok := s.entries[key]
+	if !ok {
+		return
+	}
+	delete(s.entries, key)
+	s.bytes -= e.size
+	_ = os.Remove(e.path)
+	if e.link != nil {
+		_ = e.link.Close()
+	}
+}
+
+// enforceLimitLocked 按创建时间从旧到新淘汰空闲条目。
+// newestKey 是本次刚创建、马上要用的条目，永不淘汰它；避免超大包刚建就被自己淘汰。
+func (s *archivePlainStore) enforceLimitLocked(newestKey ...string) {
+	protected := ""
+	if len(newestKey) > 0 {
+		protected = newestKey[0]
+	}
+	for s.bytes > archivePlainMaxBytes {
+		var oldestKey string
+		var oldest time.Time
+		found := false
+		for key, e := range s.entries {
+			if key == protected || e.readers > 0 || len(e.inflight) > 0 {
+				continue
+			}
+			if !found || e.createdAt.Before(oldest) {
+				oldestKey, oldest, found = key, e.createdAt, true
+			}
+		}
+		if !found {
+			return // 剩下的都在用，下次再淘汰
+		}
+		s.removeLocked(oldestKey)
+	}
+}
+
+type archivePlainRangeReader struct {
+	key  string
+	size int64
+	ctx  context.Context
+}
+
+// fetchSegment 从底层拉取 [start, end) 写入稀疏文件。end 已按文件大小收敛。
+func (r *archivePlainRangeReader) fetchSegment(e *archivePlainEntry, start, end int64) error {
+	rc, err := e.base.RangeRead(r.ctx, http_range.Range{Start: start, Length: end - start})
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	_, copyErr := utils.CopyWithBuffer(&buf, rc)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if int64(buf.Len()) != end-start {
+		return fmt.Errorf("archive plaintext short read: got %d want %d", buf.Len(), end-start)
+	}
+	f, err := os.OpenFile(e.path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteAt(buf.Bytes(), start)
+	return err
+}
+
+type chunkSegment struct{ start, end int64 }
+
+func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Range) (io.ReadCloser, error) {
+	archivePlains.mu.Lock()
+	e, ok := archivePlains.entries[r.key]
+	if !ok {
+		archivePlains.mu.Unlock()
+		return nil, fmt.Errorf("archive plaintext cache entry %s gone", r.key)
+	}
+	// 立即占用一个 reader，确保整个读取期间条目不会被淘汰。
+	e.readers++
+	e.expiresAt = time.Now().Add(archivePlainTTL)
+	archivePlains.mu.Unlock()
+	// 成功返回 section 后由 section.Close 负责归还；这里只覆盖错误路径。
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		archivePlains.mu.Lock()
+		if e.readers > 0 {
+			e.readers--
+		}
+		archivePlains.mu.Unlock()
+	}
+
+	start := hr.Start
+	if start < 0 {
+		start = 0
+	}
+	length := hr.Length
+	if length < 0 || start+length > e.size {
+		length = e.size - start
+	}
+	if length <= 0 {
+		release()
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	first, last := start/archivePlainChunkSize, (start+length-1)/archivePlainChunkSize
+
+	for {
+		var claimed []int
+		var waits []chan struct{}
+		archivePlains.mu.Lock()
+		for c := first; c <= last; c++ {
+			idx := int(c)
+			if idx >= len(e.chunks) {
+				archivePlains.mu.Unlock()
+				release()
+				return nil, fmt.Errorf("archive plaintext chunk %d out of range", idx)
+			}
+			if e.chunks[idx] {
+				continue
+			}
+			if ch, waiting := e.inflight[idx]; waiting {
+				waits = append(waits, ch)
+				continue
+			}
+			ch := make(chan struct{})
+			e.inflight[idx] = ch
+			claimed = append(claimed, idx)
+		}
+		archivePlains.mu.Unlock()
+
+		if len(claimed) > 0 {
+			// 合并连续块，减少远端请求次数；claimed 由小到大生成，天然有序。
+			var segments []chunkSegment
+			for _, idx := range claimed {
+				cs := int64(idx) * archivePlainChunkSize
+				ce := cs + archivePlainChunkSize
+				if ce > e.size {
+					ce = e.size
+				}
+				if n := len(segments); n > 0 && segments[n-1].end == cs {
+					segments[n-1].end = ce
+				} else {
+					segments = append(segments, chunkSegment{cs, ce})
+				}
+			}
+			fetchErr := error(nil)
+			for _, seg := range segments {
+				if fetchErr = r.fetchSegment(e, seg.start, seg.end); fetchErr != nil {
+					break
+				}
+			}
+			archivePlains.mu.Lock()
+			for _, idx := range claimed {
+				ch := e.inflight[idx]
+				if fetchErr == nil {
+					e.chunks[idx] = true
+				}
+				delete(e.inflight, idx)
+				if ch != nil {
+					close(ch)
+				}
+			}
+			e.expiresAt = time.Now().Add(archivePlainTTL)
+			archivePlains.mu.Unlock()
+			if fetchErr != nil {
+				release()
+				return nil, fetchErr
+			}
+		}
+
+		if len(waits) > 0 {
+			for _, ch := range waits {
+				select {
+				case <-ch:
+				case <-r.ctx.Done():
+					release()
+					return nil, r.ctx.Err()
+				}
+			}
+		}
+
+		// 重新确认所有块就绪（等待的块可能拉取失败），否则重试。
+		ready := true
+		archivePlains.mu.Lock()
+		for c := first; c <= last; c++ {
+			if !e.chunks[int(c)] {
+				ready = false
+				break
+			}
+		}
+		archivePlains.mu.Unlock()
+		if ready {
+			break
+		}
+	}
+
+	f, err := os.Open(e.path)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	released = true // 归还责任转移给 section.Close
+	log.Debugf("archive plaintext cache: key=%s range=%d+%d", r.key, start, length)
+	return &archivePlainSection{
+		SectionReader: io.NewSectionReader(f, start, length),
+		file:          f,
+		key:           r.key,
+	}, nil
+}
+
+type archivePlainSection struct {
+	*io.SectionReader
+	file   *os.File
+	key    string
+	once   sync.Once
+}
+
+func (s *archivePlainSection) Close() error {
+	s.once.Do(func() {
+		archivePlains.mu.Lock()
+		if e, ok := archivePlains.entries[s.key]; ok && e.readers > 0 {
+			e.readers--
+		}
+		archivePlains.mu.Unlock()
+		_ = s.file.Close()
+	})
+	return nil
+}
+
+// archivePlainDelete 供测试与失效清理使用。
+func archivePlainDelete(key string) {
+	archivePlains.mu.Lock()
+	defer archivePlains.mu.Unlock()
+	archivePlains.removeLocked(key)
+}

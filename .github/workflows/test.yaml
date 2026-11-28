@@ -52,3 +52,8 @@ jobs:
       - name: Race test (search & index watcher)
         shell: bash
         run: go test -race ./internal/search/... ./internal/indexwatch/... -count=1 -timeout 15m
+
+      # 归档明文块缓存：首图按需拉取、翻页命中本地稀疏文件、并发 singleflight。
+      - name: Archive plaintext cache tests (race)
+        shell: bash
+        run: go test -race ./internal/op/ -run 'TestArchivePlain|TestArchiveCacheDecision' -count=1 -timeout 10m

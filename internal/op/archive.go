@@ -64,6 +64,12 @@ func GetArchiveToolAndStream(ctx context.Context, storage driver.Driver, path st
 	if err != nil {
 		return nil, nil, nil, errors.WithMessagef(err, "failed get [%s] link", path)
 	}
+	// 明文块缓存：crypt + 远端盘上同一压缩包的多次随机读（首图、目录树、翻页预加载）
+	// 共享一份惰性下载的明文稀疏文件，避免重复解密与重复拉取中央目录。
+	l, err = wrapArchiveLink(ctx, storage, path, obj, l)
+	if err != nil {
+		return nil, nil, nil, errors.WithMessagef(err, "failed wrap archive link [%s]", path)
+	}
 
 	// Get archive tool
 	var partExt *tool.MultipartExtension
@@ -165,8 +171,8 @@ func getArchiveMeta(ctx context.Context, storage driver.Driver, path string, arg
 			if meta != nil && meta.GetTree() != nil {
 				archiveMetaProvider.Sort = &storage.GetStorage().Sort
 			}
-			if !storage.Config().NoCache {
-				Expiration := time.Minute * time.Duration(storage.GetStorage().CacheExpiration)
+			if shouldCacheArchive(storage) {
+				Expiration := archiveCacheTTL(storage)
 				archiveMetaProvider.Expiration = &Expiration
 			}
 			return obj, archiveMetaProvider, err
@@ -193,8 +199,8 @@ func getArchiveMeta(ctx context.Context, storage driver.Driver, path string, arg
 	if meta.GetTree() != nil {
 		archiveMetaProvider.Sort = &storage.GetStorage().Sort
 	}
-	if !storage.Config().NoCache {
-		Expiration := time.Minute * time.Duration(storage.GetStorage().CacheExpiration)
+	if shouldCacheArchive(storage) {
+		Expiration := archiveCacheTTL(storage)
 		archiveMetaProvider.Expiration = &Expiration
 	}
 	return obj, archiveMetaProvider, err
@@ -234,10 +240,10 @@ func ListArchive(ctx context.Context, storage driver.Driver, path string, args m
 			model.SortFiles(files, storage.GetStorage().OrderBy, storage.GetStorage().OrderDirection)
 		}
 		model.ExtractFolder(files, storage.GetStorage().ExtractFolder)
-		if !storage.Config().NoCache {
+		if shouldCacheArchive(storage) {
 			if len(files) > 0 {
 				log.Debugf("set cache: %s => %+v", key, files)
-				archiveListCache.Set(key, files, gocache.WithEx[[]model.Obj](time.Minute*time.Duration(storage.GetStorage().CacheExpiration)))
+				archiveListCache.Set(key, files, gocache.WithEx[[]model.Obj](archiveCacheTTL(storage)))
 			} else {
 				log.Debugf("del cache: %s", key)
 				archiveListCache.Del(key)
