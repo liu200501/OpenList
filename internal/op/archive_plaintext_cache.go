@@ -182,15 +182,19 @@ func (s *archivePlainStore) create(key string, size int64, base model.RangeReade
 		expiresAt: now.Add(archivePlainTTL),
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, ok := s.entries[key]; ok {
+		s.mu.Unlock()
+		// 文件 I/O 放到锁外，避免 Windows 上 os.Remove 阻塞持锁导致死锁。
 		_ = os.Remove(tmpPath)
 		_ = link.Close()
 		return nil
 	}
 	s.entries[key] = entry
 	s.bytes += size
-	s.enforceLimitLocked(key)
+	var cleanups []archivePlainCleanup
+	s.enforceLimitLocked(key, &cleanups)
+	s.mu.Unlock()
+	applyArchivePlainCleanups(cleanups)
 	return nil
 }
 
@@ -211,38 +215,51 @@ func (s *archivePlainStore) startSweeper() {
 	}()
 }
 
-func (s *archivePlainStore) sweep() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	for key, e := range s.entries {
-		if now.After(e.expiresAt) && e.readers == 0 && len(e.inflight) == 0 {
-			s.removeLocked(key)
+// archivePlainCleanup 记录淘汰条目需要在锁外完成的 I/O。
+type archivePlainCleanup struct {
+	path string
+	link *model.Link
+}
+
+// applyArchivePlainCleanups 在解锁后删除缓存文件并关闭底层链接。文件 I/O 绝不能
+// 在持有 s.mu 时进行：Windows 上 os.Remove 可能因文件被占用而阻塞，持锁会连带
+// 卡死所有等待该锁的 goroutine。
+func applyArchivePlainCleanups(cleanups []archivePlainCleanup) {
+	for _, c := range cleanups {
+		_ = os.Remove(c.path)
+		if c.link != nil {
+			_ = c.link.Close()
 		}
 	}
 }
 
-// removeLocked 调用方必须持有 s.mu。
-func (s *archivePlainStore) removeLocked(key string) {
+func (s *archivePlainStore) sweep() {
+	var cleanups []archivePlainCleanup
+	s.mu.Lock()
+	now := time.Now()
+	for key, e := range s.entries {
+		if now.After(e.expiresAt) && e.readers == 0 && len(e.inflight) == 0 {
+			s.removeLocked(key, &cleanups)
+		}
+	}
+	s.mu.Unlock()
+	applyArchivePlainCleanups(cleanups)
+}
+
+// removeLocked 调用方必须持有 s.mu；只改内存，把需要清理的 I/O 追加到 cleanups。
+func (s *archivePlainStore) removeLocked(key string, cleanups *[]archivePlainCleanup) {
 	e, ok := s.entries[key]
 	if !ok {
 		return
 	}
 	delete(s.entries, key)
 	s.bytes -= e.size
-	_ = os.Remove(e.path)
-	if e.link != nil {
-		_ = e.link.Close()
-	}
+	*cleanups = append(*cleanups, archivePlainCleanup{path: e.path, link: e.link})
 }
 
 // enforceLimitLocked 按创建时间从旧到新淘汰空闲条目。
-// newestKey 是本次刚创建、马上要用的条目，永不淘汰它；避免超大包刚建就被自己淘汰。
-func (s *archivePlainStore) enforceLimitLocked(newestKey ...string) {
-	protected := ""
-	if len(newestKey) > 0 {
-		protected = newestKey[0]
-	}
+// protected 是本次刚创建、马上要用的条目，永不淘汰它；避免超大包刚建就被自己淘汰。
+func (s *archivePlainStore) enforceLimitLocked(protected string, cleanups *[]archivePlainCleanup) {
 	for s.bytes > archivePlainMaxBytes {
 		var oldestKey string
 		var oldest time.Time
@@ -258,7 +275,7 @@ func (s *archivePlainStore) enforceLimitLocked(newestKey ...string) {
 		if !found {
 			return // 剩下的都在用，下次再淘汰
 		}
-		s.removeLocked(oldestKey)
+		s.removeLocked(oldestKey, cleanups)
 	}
 }
 
@@ -461,7 +478,9 @@ func (s *archivePlainSection) Close() error {
 
 // archivePlainDelete 供测试与失效清理使用。
 func archivePlainDelete(key string) {
+	var cleanups []archivePlainCleanup
 	archivePlains.mu.Lock()
-	defer archivePlains.mu.Unlock()
-	archivePlains.removeLocked(key)
+	archivePlains.removeLocked(key, &cleanups)
+	archivePlains.mu.Unlock()
+	applyArchivePlainCleanups(cleanups)
 }
