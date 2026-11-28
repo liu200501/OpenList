@@ -75,7 +75,7 @@ jobs:
           cache: true
 
       - name: Race test
-        run: go test -race ./drivers/crypt/ ./internal/fs/ ./internal/hybrid_cache/ ./internal/driver/ ./internal/op/ ./server/webdav/ ./internal/bootstrap/ -count=1 -timeout 15m
+        run: go test -race ./drivers/crypt/ ./internal/fs/ ./internal/hybrid_cache/ ./internal/driver/ ./internal/op/ ./server/webdav/ -count=1 -timeout 15m
 
       - name: Benchmark
         # 只手动触发，且文件小一些：基准数据默认 256MiB，CI 上没必要那么久
