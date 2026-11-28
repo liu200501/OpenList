@@ -1,0 +1,178 @@
+name: Build Artifacts (no release)
+
+# 手动触发：前后端同时开始编译，只产出 Actions artifact，绝不创建/上传到 Release。
+# - frontend job：编译前端 dist
+# - backend job：与前端并行，用占位 dist 编译各平台后端二进制（快速校验后端可编译）
+# - integrated job：等前端 dist 就绪后，把真实前端嵌入后端再编译一次，产出可直接运行的成品
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-artifacts-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ========== 前端：Node 24 + pnpm，产出 dist ==========
+  frontend:
+    name: Frontend dist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout frontend
+        uses: actions/checkout@v4
+        with:
+          repository: liu200501/OpenList-Frontend
+          ref: main
+          fetch-depth: 0
+          submodules: recursive
+          path: frontend
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.2"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          chmod +x build.sh
+          ./build.sh --dev --no-compress --skip-i18n
+
+      - name: Pack dist
+        run: |
+          cd frontend
+          tar -czf ../frontend-dist.tar.gz -C dist .
+          cd ..
+          ls -lh frontend-dist.tar.gz
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist.tar.gz
+          retention-days: 14
+
+  # ========== 后端：与前端并行，用占位 dist 编译各平台二进制（快速校验） ==========
+  backend:
+    name: Backend (placeholder web) ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ''
+          - goos: windows
+            goarch: amd64
+            ext: '.exe'
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Prepare placeholder web assets
+        run: |
+          mkdir -p public/dist
+          [ -f public/dist/index.html ] || printf '<!doctype html><title>CI placeholder</title>\n' > public/dist/index.html
+
+      - name: Tidy modules
+        run: go mod tidy
+
+      - name: Build backend binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p build
+          LDFLAGS="-s -w -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.Version=dev-backend-only'"
+          go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "build/openlist-backend-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" .
+          ls -lh build/
+
+      - name: Upload backend (placeholder) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-placeholder-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: build/*
+          retention-days: 14
+
+  # ========== 集成版：把真实前端嵌入后端，产出可直接运行的二进制 ==========
+  integrated:
+    name: Integrated (frontend + backend) ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs: [frontend, backend]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ''
+          - goos: windows
+            goarch: amd64
+            ext: '.exe'
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: .
+
+      - name: Extract frontend dist into public/dist
+        run: |
+          mkdir -p public/dist
+          tar -xzf frontend-dist.tar.gz -C public/dist
+          echo "--- embedded web files ---"
+          find public/dist -maxdepth 1 -type f | head -20
+
+      - name: Tidy modules
+        run: go mod tidy
+
+      - name: Build integrated binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p build
+          BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          GIT_COMMIT=$(git rev-parse --short HEAD)
+          LDFLAGS="-s -w"
+          LDFLAGS="$LDFLAGS -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.BuiltAt=$BUILT_AT'"
+          LDFLAGS="$LDFLAGS -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.GitAuthor=The OpenList Projects Contributors <noreply@oplist.org>'"
+          LDFLAGS="$LDFLAGS -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.GitCommit=$GIT_COMMIT'"
+          LDFLAGS="$LDFLAGS -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.Version=dev-integrated'"
+          LDFLAGS="$LDFLAGS -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=rolling'"
+          go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "build/openlist-integrated-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" .
+          ls -lh build/
+
+      - name: Upload integrated artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: integrated-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: build/*
+          retention-days: 14
