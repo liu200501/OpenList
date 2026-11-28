@@ -91,6 +91,9 @@ func TestCopyForMoveHandlesReadOnlyDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(srcPath, 0o755)
+	// copyForMove 会把只读权限复制到目标目录；t.TempDir 的 RemoveAll
+	// 在非 root 的 Linux 上无法删除只读目录，测试结束前必须恢复写权限。
+	defer os.Chmod(dstPath, 0o755)
 
 	driver := &Local{mkdirPerm: 0o755}
 	if err := driver.copyForMove(srcPath, dstPath); err != nil {
