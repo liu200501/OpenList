@@ -39,6 +39,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
+          version: 11.25.0
           run_install: false
 
       - name: Build frontend
@@ -113,7 +114,7 @@ jobs:
 
   # ========== 集成版：把真实前端嵌入后端，产出可直接运行的二进制 ==========
   integrated:
-    name: Integrated (frontend + backend) ${{ matrix.goos }}-${{ matrix.goarch }}
+    name: Integrated build
     needs: [frontend, backend]
     runs-on: ubuntu-latest
     strategy:
