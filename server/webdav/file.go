@@ -275,23 +275,23 @@ func moveMutation(ctx context.Context, dst, dstDir, srcName, dstName string, src
 }
 
 func runDeadPropsFileMutation(ctx context.Context, update func(*gorm.DB) error, apply func() (*fileMutation, error)) error {
-	var mutation *fileMutation
-	err := withDeadPropsTransaction(ctx, func(tx *gorm.DB) error {
-		if err := update(tx); err != nil {
-			return err
-		}
-		var err error
-		mutation, err = apply()
-		return err
-	})
+	// apply() 是文件操作，驱动内部可能写 database（db.Save 自带事务）。
+	// 绝不能把它放进 withDeadPropsTransaction 的事务回调里，否则在同一连接上
+	// 嵌套 BEGIN → SQLite "cannot start a transaction within a transaction"。
+	// 这里拆成两个阶段：文件操作先执行，随后单独提交属性表变更。
+	mutation, err := apply()
 	if err != nil {
+		return err
+	}
+	// 属性表更新失败时，尽量回滚已做的文件变更（保留原有补偿语义）。
+	if propErr := withDeadPropsTransaction(ctx, update); propErr != nil {
 		if mutation != nil && mutation.rollback != nil {
 			if rollbackErr := mutation.rollback(); rollbackErr != nil {
 				log.WithError(rollbackErr).Errorf("failed to compensate WebDAV file operation; backups may remain at %s", strings.Join(mutation.backupPaths, ", "))
-				return fmt.Errorf("%w; filesystem compensation failed: %w", err, rollbackErr)
+				return fmt.Errorf("%w; filesystem compensation failed: %w", propErr, rollbackErr)
 			}
 		}
-		return err
+		return propErr
 	}
 	if mutation != nil && mutation.finalize != nil {
 		mutation.finalize()

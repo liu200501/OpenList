@@ -330,19 +330,17 @@ func withDeadPropsTransaction(ctx context.Context, fn func(*gorm.DB) error) erro
 	if database == nil {
 		return errors.New("webdav property database is not initialized")
 	}
-	var transaction *gorm.DB
-	err := database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		transaction = tx
+	// GORM 的 Transaction 会在回调返回时自动 Commit/Rollback（含 panic 恢复）。
+	// 不要再对已结束的 tx 手动 Rollback：那既无意义，又可能在事务状态异常时
+	// 进一步破坏连接状态。回调 fn 必须只操作传入的 tx，绝不能调用会自行开启
+	// 新事务的全局 db 写操作（见 removeResourceWithDeadProps / runDeadPropsFileMutation）。
+	return database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var probe int
 		if err := tx.Raw("SELECT 1").Scan(&probe).Error; err != nil {
 			return err
 		}
 		return fn(tx)
 	})
-	if err != nil && transaction != nil {
-		_ = transaction.Rollback().Error
-	}
-	return err
 }
 
 func escapeXML(s string) string {
@@ -374,12 +372,17 @@ func deleteDeadProps(tx *gorm.DB, path string) error {
 }
 
 func removeResourceWithDeadProps(ctx context.Context, path string, remove func() error) (removeErr, transactionErr error) {
+	// 关键：remove() 是文件操作，驱动可能通过 op.MustSaveDriverStorage 写数据库
+	// （db.Save 自带事务）。若把它放进 withDeadPropsTransaction 的事务回调里，
+	// 就会在同一连接上嵌套 BEGIN，SQLite 报 "cannot start a transaction within
+	// a transaction"。因此先做实际删除，再单独清理属性表；两者不共用一个事务。
+	removeErr = remove()
+	if removeErr != nil {
+		// 文件删除失败时保留属性，避免留下指向可能仍存在资源的孤立属性。
+		return removeErr, nil
+	}
 	transactionErr = withDeadPropsTransaction(ctx, func(tx *gorm.DB) error {
-		if err := deleteDeadProps(tx, path); err != nil {
-			return err
-		}
-		removeErr = remove()
-		return removeErr
+		return deleteDeadProps(tx, path)
 	})
 	return removeErr, transactionErr
 }
