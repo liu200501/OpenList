@@ -40,13 +40,15 @@ func resetArchivePlainStore(t *testing.T) {
 	archivePlains.bytes = 0
 	archivePlains.mu.Unlock()
 	t.Cleanup(func() {
+		var cleanups []archivePlainCleanup
 		archivePlains.mu.Lock()
 		for key := range archivePlains.entries {
-			archivePlains.removeLocked(key)
+			archivePlains.removeLocked(key, &cleanups)
 		}
 		archivePlains.entries, archivePlains.bytes = oldEntries, oldBytes
 		archivePlainChunkSize = oldChunk
 		archivePlains.mu.Unlock()
+		applyArchivePlainCleanups(cleanups)
 	})
 }
 

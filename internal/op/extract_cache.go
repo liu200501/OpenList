@@ -68,18 +68,31 @@ func extractFileKey(storage driver.Driver, path string, args model.ArchiveInnerA
 	return hex.EncodeToString(sum[:])
 }
 
+// removeExtractPaths 在锁外删除缓存文件。文件 I/O 绝不能在持有 extractFiles.mu
+// 时进行：Windows 上 os.Remove 可能因文件被占用而长时间阻塞，若此时持锁会让
+// 所有等待该锁的 goroutine（包括测试 cleanup）一起卡死。
+func removeExtractPaths(paths []string) {
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+}
+
 // extractFileGet 返回仍有效的缓存条目，顺手清理过期项。
 func extractFileGet(key string) (*extractedFile, bool) {
 	extractFiles.mu.Lock()
-	defer extractFiles.mu.Unlock()
 	e, ok := extractFiles.entries[key]
 	if !ok {
+		extractFiles.mu.Unlock()
 		return nil, false
 	}
 	if time.Now().After(e.expiresAt) {
-		removeExtractFileLocked(key)
+		var toRemove []string
+		removeExtractFileLocked(key, &toRemove)
+		extractFiles.mu.Unlock()
+		removeExtractPaths(toRemove)
 		return nil, false
 	}
+	extractFiles.mu.Unlock()
 	return e, true
 }
 
@@ -87,10 +100,10 @@ func extractFileGet(key string) (*extractedFile, bool) {
 func extractFilePut(key, path string, size int64) {
 	extractFiles.startSweeper()
 	extractFiles.mu.Lock()
-	defer extractFiles.mu.Unlock()
+	var toRemove []string
 	if old, ok := extractFiles.entries[key]; ok {
 		extractFiles.bytes -= old.size
-		_ = os.Remove(old.path)
+		toRemove = append(toRemove, old.path)
 	}
 	extractFiles.entries[key] = &extractedFile{
 		path:      path,
@@ -98,27 +111,32 @@ func extractFilePut(key, path string, size int64) {
 		expiresAt: time.Now().Add(extractFileTTL),
 	}
 	extractFiles.bytes += size
-	extractFiles.enforceLimitLocked()
+	extractFiles.enforceLimitLocked(&toRemove)
+	extractFiles.mu.Unlock()
+	removeExtractPaths(toRemove)
 }
 
 func extractFileDelete(key string) {
+	var toRemove []string
 	extractFiles.mu.Lock()
-	defer extractFiles.mu.Unlock()
-	removeExtractFileLocked(key)
+	removeExtractFileLocked(key, &toRemove)
+	extractFiles.mu.Unlock()
+	removeExtractPaths(toRemove)
 }
 
-// removeExtractFileLocked 调用方必须持有 extractFiles.mu。
-func removeExtractFileLocked(key string) {
+// removeExtractFileLocked 调用方必须持有 extractFiles.mu；只改内存，把待删路径
+// 追加到 toRemove，由调用方在解锁后删除。
+func removeExtractFileLocked(key string, toRemove *[]string) {
 	if e, ok := extractFiles.entries[key]; ok {
 		extractFiles.bytes -= e.size
-		_ = os.Remove(e.path)
+		*toRemove = append(*toRemove, e.path)
 		delete(extractFiles.entries, key)
 	}
 }
 
 // enforceLimitLocked 调用方必须持有 extractFiles.mu。按过期时间从旧到新淘汰，
-// 直到总占用不超过上限。
-func (s *extractFileStore) enforceLimitLocked() {
+// 直到总占用不超过上限。文件删除延后到锁外。
+func (s *extractFileStore) enforceLimitLocked(toRemove *[]string) {
 	for s.bytes > extractFileMaxBytes && len(s.entries) > 0 {
 		var oldestKey string
 		var oldest time.Time
@@ -128,7 +146,7 @@ func (s *extractFileStore) enforceLimitLocked() {
 				oldestKey, oldest, first = k, e.expiresAt, false
 			}
 		}
-		removeExtractFileLocked(oldestKey)
+		removeExtractFileLocked(oldestKey, toRemove)
 	}
 }
 
@@ -150,14 +168,16 @@ func (s *extractFileStore) startSweeper() {
 }
 
 func (s *extractFileStore) sweep() {
+	var toRemove []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now()
 	for k, e := range s.entries {
 		if now.After(e.expiresAt) {
-			removeExtractFileLocked(k)
+			removeExtractFileLocked(k, &toRemove)
 		}
 	}
+	s.mu.Unlock()
+	removeExtractPaths(toRemove)
 }
 
 // cachedExtract 是 singleflight 的结果：一份落到磁盘的完整解压内容。
