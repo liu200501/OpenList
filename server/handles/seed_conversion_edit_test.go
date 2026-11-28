@@ -23,7 +23,7 @@ func TestDisplaySeedTaskDoesNotRegisterRetryRoutes(t *testing.T) {
 	options.Running = false
 	manager := tache.NewManager[*fs.SeedSaveTask](tache.WithOptions(*options))
 	engine := gin.New()
-	taskRoute(engine.Group("/seed_save"), manager, false)
+	taskRoute(engine.Group("/seed_save"), manager, false, false)
 	routes := make(map[string]bool)
 	for _, route := range engine.Routes() {
 		routes[route.Path] = true

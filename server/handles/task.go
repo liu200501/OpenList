@@ -253,6 +253,7 @@ func SetupTaskRoute(g *gin.RouterGroup) {
 	taskRoute(g.Group("/decompress"), fs.ArchiveDownloadTaskManager, false)
 	taskRoute(g.Group("/decompress_upload"), fs.ArchiveContentUploadTaskManager, false)
 	// 种子相关任务：生成哈希与秒传/中转保存现在都能在任务列表看到进度。
-	taskRoute(g.Group("/seed_generate"), fs.SeedGenerateTaskManager, false)
+	// 均为纯展示任务，不支持 retry（与官方种子任务语义一致）。
+	taskRoute(g.Group("/seed_generate"), fs.SeedGenerateTaskManager, false, false)
 	taskRoute(g.Group("/seed_save"), fs.SeedSaveTaskManager, false, false)
 }
