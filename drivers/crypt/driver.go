@@ -32,6 +32,10 @@ type Crypt struct {
 	model.Storage
 	Addition
 	cipher *rcCrypt.Cipher
+
+	// 视频缩略图取帧位置，由 Addition.VideoThumbnailPos 解析而来。
+	videoThumbPos             float64
+	videoThumbPosIsPercentage bool
 }
 
 const obfuscatedPrefix = "___Obfuscated___"
@@ -62,6 +66,9 @@ func (d *Crypt) Init(ctx context.Context) error {
 	d.FileNameEncoding = utils.GetNoneEmpty(d.FileNameEncoding, "base64")
 	d.EncryptedSuffix = utils.GetNoneEmpty(d.EncryptedSuffix, ".bin")
 	d.RemotePath = utils.FixAndCleanPath(d.RemotePath)
+	if err := d.parseVideoThumbnailPos(); err != nil {
+		return err
+	}
 
 	p, _ := strings.CutPrefix(d.Password, obfuscatedPrefix)
 	p2, _ := strings.CutPrefix(d.Salt, obfuscatedPrefix)
@@ -117,6 +124,28 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 	folderThumbEnabled := d.FolderThumbnail && hasReqPath
 	apiURL := common.GetApiUrl(ctx)
 
+	// 一次性读取底层 .thumbnails 目录，建立「明文文件名 -> webp 对象」映射。
+	// 这样每个文件既能拿到用于缓存刷新的版本号，也无需逐个探测对象是否存在。
+	thumbObjs := make(map[string]model.Obj)
+	if thumbEnabled {
+		if children, err := fs.List(ctx, d.thumbnailDirUnder(remoteFullPath), &fs.ListArgs{NoLog: true, SkipHook: true}); err == nil {
+			for _, child := range children {
+				if child.IsDir() {
+					continue
+				}
+				plain := child.GetName()
+				if model.GetObjMask(child)&model.Virtual == 0 {
+					if decrypted, err := d.cipher.DecryptFileName(model.UnwrapObjName(child).GetName()); err == nil {
+						plain = decrypted
+					}
+				}
+				if strings.HasSuffix(plain, thumbnailExt) {
+					thumbObjs[strings.TrimSuffix(plain, thumbnailExt)] = child
+				}
+			}
+		}
+	}
+
 	result := make([]model.Obj, 0, len(objs))
 	folderTargets := make([]folderThumbTarget, 0)
 	for _, obj := range objs {
@@ -162,8 +191,21 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 		}
 		var thumb string
 		if thumbEnabled {
-			thumbPath := stdpath.Join(args.ReqPath, thumbnailDirName, name+thumbnailExt)
+			thumbPath := videoThumbVirtualPath(args.ReqPath, name)
+			var thumbObj model.Obj
+			if isVideoThumbnailTarget(!d.DisableVideoThumbnailAutoGen, objRes.IsFolder, name) {
+				thumbObj = d.ensureVideoThumbnail(ctx, args.ReqPath, name, objRes)
+			}
+			if thumbObj == nil {
+				thumbObj = thumbObjs[name] // may be nil for images / missing webp
+			}
 			thumb = signedDownURL(apiURL, thumbPath)
+			// Keep the file thumbnail in sync with .thumbnails: when the webp is
+			// (re)generated the version changes, so browsers re-fetch instead of
+			// reusing a cached response for the same signed URL.
+			if thumbObj != nil {
+				thumb = appendThumbVersion(thumb, videoThumbVersion(thumbObj))
+			}
 		}
 		objThumb := &model.ObjThumb{
 			Object:    *objRes,
