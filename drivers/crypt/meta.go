@@ -17,6 +17,10 @@ type Addition struct {
 
 	Thumbnail bool `json:"thumbnail" required:"true" default:"false" help:"启用缩略图（缩略图需预先生成在 .thumbnails 目录下）"`
 
+	// VideoThumbnailPos 取帧位置：纯数字表示第 N 秒，"N%" 表示视频时长的 N%。
+	// 只影响首次生成：已存在的 webp 不会被覆盖。
+	VideoThumbnailPos string `json:"video_thumbnail_pos" default:"20%" help:"视频缩略图取帧位置：数字为第 N 秒，如 5；N% 为视频时长的百分比，如 20%。webp 缺失时自动生成，已存在不覆盖"`
+
 	// FolderThumbnail 让文件夹图标直接显示「文件夹内按名称排序的第一张图片」。
 	// 与 Thumbnail 相互独立：关闭 Thumbnail 时文件夹封面依然生效，只是不读预生成 webp。
 	FolderThumbnail bool `json:"folder_thumbnail" required:"false" default:"false" help:"用文件夹内第一张图片作为文件夹缩略图（每个子文件夹额外列一次目录并探测预生成缩略图；单次列目录最多处理 50 个文件夹）"`

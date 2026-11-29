@@ -1,0 +1,400 @@
+# crypt 视频缩略图自动生成：编译 + 单元测试 + 端到端验证
+#
+# 本地不做编译/测试（用户要求），全部放到 GitHub Actions 上跑：
+#   1) go build ./...                      —— 保证全仓可编译（含 drivers/crypt、server/handles 改动）
+#   2) go test ./drivers/crypt/...         —— 缩略图相关单测（含 video_thumb_test.go 新增用例）
+#   3) E2E：ffmpeg 造真实视频 -> crypt 列目录 -> 断言 .thumbnails/*.webp 自动生成
+#      -> 断言 thumb URL 200 且为 WEBP -> 更新 webp 后断言 URL 的 v 版本号变化
+#
+# 与既有 test.yaml 的关系：test.yaml 是全量测试，本工作流只聚焦 crypt 视频缩略图改动。
+
+name: Crypt Video Thumbnail Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypt-video-thumb-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENLIST_ADMIN_PASSWORD: VideoThumbE2e123!
+  # logrus 落盘固定到 .e2e/server.log（env 前缀 OPENLIST_ + LOG_NAME）
+  OPENLIST_LOG_NAME: ${{ github.workspace }}/.e2e/server.log
+  E2E_DIR: .e2e
+  E2E_BASE: http://127.0.0.1:5244
+
+jobs:
+  test:
+    name: Build & Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go（按 go.mod）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 校验 Go 工具链（必要时回退 GOTOOLCHAIN=local）
+        shell: bash
+        # go.mod 含 `toolchain go1.27.3`，runner 下载失败时回退到 setup-go 装好的版本。
+        run: |
+          set -euo pipefail
+          if ! go version >/dev/null 2>&1; then
+            echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          fi
+          GOTOOLCHAIN=local go version
+
+      - name: 准备 embed 占位产物
+        # public/dist 被 .gitignore 排除，go:embed 只需占位文件即可编译（E2E 只走 API）。
+        shell: bash
+        run: |
+          mkdir -p public/dist
+          [ -f public/dist/index.html ] || printf '<!doctype html><title>CI placeholder</title>\n' > public/dist/index.html
+
+      - name: 编译全部包
+        run: GOTOOLCHAIN=local go build ./...
+
+      - name: 运行 crypt 缩略图单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          GOTOOLCHAIN=local go test ./drivers/crypt/... -count=1 -v \
+            -run 'TestVideoThumb|TestIsVideoThumbnailTarget|TestParseVideoThumbnailPos|TestThumbSeekSeconds|TestAppendThumbVersion|TestThumbnail|TestShouldSyncThumbnail|TestFolderThumb|TestIsFolderThumbImage|TestFirstFolderThumbImage'
+
+      - name: 运行全量 crypt 测试
+        run: GOTOOLCHAIN=local go test ./drivers/crypt/... -count=1
+
+      - name: 运行 server/handles 测试（下载缓存头改动）
+        shell: bash
+        run: |
+          set -euo pipefail
+          if GOTOOLCHAIN=local go list ./server/handles/ >/dev/null 2>&1; then
+            GOTOOLCHAIN=local go test ./server/handles/... -count=1
+          else
+            echo "server/handles 没有可测试包，跳过"
+          fi
+
+      # ---------------- 端到端：自动生成视频缩略图 ----------------
+      - name: 安装 ffmpeg（若镜像未自带）
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libwebp || { echo "ffmpeg 缺少 libwebp 编码器"; exit 1; }
+
+      - name: 用 ffmpeg 生成测试视频与两个不同的 WebP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .e2e/assets
+          # 2 秒测试视频，供 crypt 自动生成缩略图
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i testsrc=duration=2:size=160x90:rate=10 \
+            -c:v libx264 -pix_fmt yuv420p .e2e/assets/clip.mp4
+          test -s .e2e/assets/clip.mp4
+          echo "测试视频: $(stat -c%s .e2e/assets/clip.mp4) bytes"
+          # 两个尺寸不同的有效 WebP，用于验证「更新 .thumbnails 后 URL 版本号变化」
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i color=c=green:s=160x90:d=1 \
+            -frames:v 1 -c:v libwebp .e2e/assets/a.webp
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i color=c=blue:s=64x36:d=1 \
+            -frames:v 1 -c:v libwebp .e2e/assets/b.webp
+          test -s .e2e/assets/a.webp && test -s .e2e/assets/b.webp
+          echo "webp A/B: $(stat -c%s .e2e/assets/a.webp) / $(stat -c%s .e2e/assets/b.webp) bytes"
+
+      - name: 编译后端二进制
+        run: GOTOOLCHAIN=local go build -o openlist-e2e .
+
+      - name: 启动 OpenList
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .e2e/data/localroot/enc
+          nohup ./openlist-e2e server --data "$PWD/.e2e/data" --log-std > .e2e/server.stdout.log 2>&1 &
+          echo $! > .e2e/server.pid
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:5244/ping | grep -q pong; then
+              echo "PASS: /ping ready (${i}s)"
+              exit 0
+            fi
+            if ! kill -0 "$(cat .e2e/server.pid)" 2>/dev/null; then
+              echo "服务端提前退出"; tail -n 80 .e2e/server.stdout.log; exit 1
+            fi
+            sleep 1
+          done
+          echo "健康检查超时"; tail -n 80 .e2e/server.stdout.log; exit 1
+
+      - name: 生成 E2E 断言脚本（内联）
+        shell: bash
+        run: |
+          cat > .e2e/e2e_video_thumb.py <<'PY'
+          """crypt 视频缩略图自动生成 E2E：只通过 HTTP API 操作。"""
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          BASE = os.environ.get("E2E_BASE", "http://127.0.0.1:5244")
+          E2E = os.environ.get("E2E_DIR", ".e2e")
+          LOCALROOT = os.path.abspath(os.path.join(E2E, "data", "localroot"))
+          PASSWORD = os.environ.get("OPENLIST_ADMIN_PASSWORD", "VideoThumbE2e123!")
+          VIDEO = open(os.path.join(E2E, "assets", "clip.mp4"), "rb").read()
+          WEBP_A = open(os.path.join(E2E, "assets", "a.webp"), "rb").read()
+          WEBP_B = open(os.path.join(E2E, "assets", "b.webp"), "rb").read()
+
+          results = []
+
+          def check(case, label, ok, detail=""):
+              line = ("PASS: " if ok else "FAIL: ") + case + " - " + label
+              if detail:
+                  line += " | " + str(detail)
+              print(line, flush=True)
+              results.append((case, label, bool(ok), detail))
+
+          def http(method, path, body=None, headers=None, timeout=60):
+              h = dict(headers or {})
+              data = None
+              if body is not None:
+                  if isinstance(body, (dict, list)):
+                      data = json.dumps(body).encode("utf-8")
+                      h.setdefault("Content-Type", "application/json")
+                  else:
+                      data = body
+              req = urllib.request.Request(BASE + path, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except urllib.error.URLError as e:
+                  return 0, str(e).encode()
+
+          TOKEN = ""
+
+          def api(method, path, body=None, expect=200):
+              code, raw = http(method, path, body, {"Authorization": TOKEN})
+              try:
+                  j = json.loads(raw)
+              except Exception:
+                  j = None
+              ok = code == expect and (j is None or j.get("code") == 200)
+              if not ok:
+                  print("   API %s %s -> HTTP %s body=%s" % (
+                      method, path, code, raw[:300].decode("utf-8", "replace")), flush=True)
+              return ok, j
+
+          def upload(virtual_path, data, ctype="application/octet-stream"):
+              p = urllib.parse.quote(virtual_path, safe="")
+              code, raw = http("PUT", "/api/fs/put", data,
+                               {"Authorization": TOKEN, "File-Path": p, "Content-Type": ctype})
+              try:
+                  j = json.loads(raw) if raw.startswith(b"{") else None
+              except Exception:
+                  j = None
+              ok = code == 200 and j and j.get("code") == 200
+              if not ok:
+                  print("   PUT %s -> HTTP %s body=%s" % (
+                      virtual_path, code, raw[:300].decode("utf-8", "replace")), flush=True)
+              return ok
+
+          def mkdir(path):
+              return api("POST", "/api/fs/mkdir", {"path": path})[0]
+
+          def listing(path, refresh=True):
+              ok, j = api("POST", "/api/fs/list",
+                          {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": refresh})
+              if not (ok and j):
+                  return []
+              return j.get("data", {}).get("content", []) or []
+
+          def thumb_of(path, name, refresh=True):
+              for o in listing(path, refresh):
+                  if o.get("name") == name:
+                      return o.get("thumb") or ""
+              return ""
+
+          def get_bytes(url):
+              if url.startswith("http://") or url.startswith("https://"):
+                  u = urllib.parse.urlsplit(url)
+                  path = u.path + (("?" + u.query) if u.query else "")
+              else:
+                  path = url
+              return http("GET", path, timeout=60)
+
+          # ------------------------------------------------------------ 0. 登录
+          code, raw = http("GET", "/ping")
+          check("setup", "GET /ping 200 pong", code == 200 and raw == b"pong", "HTTP %s" % code)
+          code, raw = http("POST", "/api/auth/login", {"username": "admin", "password": PASSWORD})
+          try:
+              TOKEN = json.loads(raw).get("data", {}).get("token", "")
+          except Exception:
+              TOKEN = ""
+          check("setup", "admin 登录", bool(TOKEN), "token 长度 %d" % len(TOKEN))
+
+          # ------------------------------------------------------------ 1. 存储
+          local_add = {"root_folder_path": LOCALROOT, "thumbnail": False,
+                       "mkdir_perm": "777", "recycle_bin_path": "delete permanently"}
+          ok, _ = api("POST", "/api/admin/storage/create",
+                      {"mount_path": "/local", "driver": "Local",
+                       "addition": json.dumps(local_add), "order": 0})
+          check("setup", "创建 Local /local", ok)
+
+          crypt_add = {
+              "filename_encryption": "standard",
+              "directory_name_encryption": "true",
+              "remote_path": "/local/enc",
+              "password": "VideoThumbCryptPass",
+              "salt": "VideoThumbSalt",
+              "encrypted_suffix": ".bin",
+              "filename_encoding": "base64",
+              "thumbnail": True,
+              "video_thumbnail_pos": "50%",   # 视频时长 50% 位置（视频长 2 秒 -> 第 1 秒）
+              "show_hidden": True,
+              "name_map_scan": False,
+              "disable_resumable_upload": True,
+          }
+          ok, _ = api("POST", "/api/admin/storage/create",
+                      {"mount_path": "/crypt", "driver": "Crypt",
+                       "addition": json.dumps(crypt_add), "order": 1})
+          check("setup", "创建 Crypt /crypt（thumbnail + video_thumbnail_pos=50%）", ok)
+
+          for _ in range(40):
+              _, sj = api("GET", "/api/admin/storage/list")
+              sl = ((sj or {}).get("data") or {}).get("content") or []
+              states = {s.get("mount_path"): s.get("status") for s in sl}
+              if states.get("/crypt") == "work":
+                  break
+              time.sleep(0.5)
+          check("setup", "Crypt status=work", states.get("/crypt") == "work", str(states))
+
+          # ------------------------------------------------------------ 2. 上传视频（不预生成 webp）
+          check("setup", "mkdir /crypt/videos", mkdir("/crypt/videos"))
+          check("auto", "上传视频 clip.mp4（.thumbnails 为空）",
+                upload("/crypt/videos/clip.mp4", VIDEO, "video/mp4"))
+
+          # 触发列目录：crypt.List 应自动生成 webp
+          thumb_url = ""
+          for _ in range(40):
+              thumb_url = thumb_of("/crypt/videos", "clip.mp4", refresh=True)
+              if "&v=" in thumb_url:
+                  break
+              time.sleep(0.5)
+          check("auto", "列目录后 thumb URL 带版本号（说明 webp 已生成）",
+                "&v=" in thumb_url, thumb_url[:200])
+
+          webp_names = [o.get("name") for o in listing("/crypt/videos/.thumbnails")]
+          check("auto", ".thumbnails 自动生成 clip.mp4.webp",
+                "clip.mp4.webp" in webp_names, str(webp_names))
+
+          code, body = get_bytes(thumb_url) if thumb_url else (0, b"")
+          is_webp = len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] == b"WEBP"
+          check("auto", "thumb URL 返回 200 且是有效 WEBP",
+                code == 200 and is_webp, "HTTP %s, %d bytes, WEBP=%s" % (code, len(body), is_webp))
+
+          # ------------------------------------------------------------ 3. 更新 webp -> 版本号变化
+          url_before = thumb_of("/crypt/videos", "clip.mp4", refresh=True)
+          check("refresh", "用 WebP B 覆盖 .thumbnails/clip.mp4.webp",
+                upload("/crypt/videos/.thumbnails/clip.mp4.webp", WEBP_B, "image/webp"))
+          url_after = ""
+          for _ in range(20):
+              url_after = thumb_of("/crypt/videos", "clip.mp4", refresh=True)
+              if url_after != url_before:
+                  break
+              time.sleep(0.5)
+          def ver(u):
+              return u.split("&v=", 1)[1] if "&v=" in u else ""
+          check("refresh", ".thumbnails 更新后 thumb URL 的 v 版本号改变",
+                ver(url_after) != ver(url_before), "%s -> %s" % (ver(url_before), ver(url_after)))
+          code, body = get_bytes(url_after) if url_after else (0, b"")
+          check("refresh", "新 URL 返回更新后的 WebP B（字节一致）",
+                code == 200 and body == WEBP_B, "HTTP %s, %d vs %d bytes" % (code, len(body), len(WEBP_B)))
+
+          # ------------------------------------------------------------ 4. 纯秒数配置："1" = 第 1 秒
+          sec_add = dict(crypt_add)
+          sec_add.update({"video_thumbnail_pos": "1", "remote_path": "/local/enc-sec"})
+          ok, _ = api("POST", "/api/admin/storage/create",
+                      {"mount_path": "/crypt-sec", "driver": "Crypt",
+                       "addition": json.dumps(sec_add), "order": 2})
+          check("boundary", "创建 /crypt-sec（video_thumbnail_pos=1 秒）", ok)
+          check("boundary", "mkdir /crypt-sec/videos", mkdir("/crypt-sec/videos"))
+          check("boundary", "上传视频到 /crypt-sec/videos",
+                upload("/crypt-sec/videos/clip.mp4", VIDEO, "video/mp4"))
+          sec_thumb = ""
+          for _ in range(40):
+              sec_thumb = thumb_of("/crypt-sec/videos", "clip.mp4", refresh=True)
+              if "&v=" in sec_thumb:
+                  break
+              time.sleep(0.5)
+          check("boundary", "纯秒数配置也自动生成 .webp", "&v=" in sec_thumb, sec_thumb[:200])
+          sec_names = [o.get("name") for o in listing("/crypt-sec/videos/.thumbnails")]
+          check("boundary", "纯秒数配置生成 clip.mp4.webp",
+                "clip.mp4.webp" in sec_names, str(sec_names))
+
+          # ------------------------------------------------------------ 5. 开关：thumbnail=false 不自动生成
+          off_add = dict(crypt_add)
+          off_add.update({"thumbnail": False, "remote_path": "/local/enc-off"})
+          ok, _ = api("POST", "/api/admin/storage/create",
+                      {"mount_path": "/crypt-off", "driver": "Crypt",
+                       "addition": json.dumps(off_add), "order": 3})
+          check("boundary", "创建 /crypt-off（thumbnail=false）", ok)
+          check("boundary", "mkdir /crypt-off/videos", mkdir("/crypt-off/videos"))
+          check("boundary", "上传视频到 /crypt-off/videos",
+                upload("/crypt-off/videos/clip.mp4", VIDEO, "video/mp4"))
+          thumb_off = thumb_of("/crypt-off/videos", "clip.mp4", refresh=True)
+          off_thumbs = [o.get("name") for o in listing("/crypt-off/videos/.thumbnails")]
+          check("boundary", "thumbnail=false 时不自动生成 .webp",
+                "clip.mp4.webp" not in off_thumbs, str(off_thumbs))
+
+          # ------------------------------------------------------------ 汇总
+          passed = sum(1 for _, _, ok, _ in results if ok)
+          for case, label, ok, detail in results:
+              if not ok:
+                  print("FAIL: %s - %s | %s" % (case, label, detail), flush=True)
+          print("TOTAL: %d/%d PASS" % (passed, len(results)), flush=True)
+          sys.exit(0 if passed == len(results) else 1)
+          PY
+
+      - name: 运行 E2E 断言（自动生成 / 刷新 / 开关）
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .e2e/e2e_video_thumb.py 2>&1 | tee .e2e/e2e_video_thumb.log
+
+      - name: 验收汇总
+        if: success()
+        shell: bash
+        run: grep -E '^PASS:|^TOTAL:' .e2e/e2e_video_thumb.log
+
+      - name: 失败诊断
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== E2E 输出 ==="; tail -n 120 .e2e/e2e_video_thumb.log 2>/dev/null || true
+          echo "=== 服务端 stdout ==="; tail -n 120 .e2e/server.stdout.log 2>/dev/null || true
+          echo "=== logrus 日志 ==="; tail -n 120 .e2e/server.log 2>/dev/null || true
+          exit 1
+
+      - name: 停止 OpenList
+        if: always()
+        shell: bash
+        run: kill "$(cat .e2e/server.pid 2>/dev/null)" 2>/dev/null || true
