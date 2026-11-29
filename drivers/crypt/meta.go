@@ -17,6 +17,11 @@ type Addition struct {
 
 	Thumbnail bool `json:"thumbnail" required:"true" default:"false" help:"启用缩略图（缩略图需预先生成在 .thumbnails 目录下）"`
 
+	// DisableVideoThumbnailAutoGen 控制视频 webp 缺失时是否自动生成。
+	// 用「禁用」语义：老配置的 addition JSON 没有这个 key 时为 false，
+	// 即默认开启自动生成，升级后行为平滑。
+	DisableVideoThumbnailAutoGen bool `json:"disable_video_thumbnail_auto_gen" default:"false" help:"关闭视频缩略图自动生成：webp 缺失时不再调用 ffmpeg 生成，只使用 .thumbnails 下已有的 webp"`
+
 	// VideoThumbnailPos 取帧位置：纯数字表示第 N 秒，"N%" 表示视频时长的 N%。
 	// 只影响首次生成：已存在的 webp 不会被覆盖。
 	VideoThumbnailPos string `json:"video_thumbnail_pos" default:"20%" help:"视频缩略图取帧位置：数字为第 N 秒，如 5；N% 为视频时长的百分比，如 20%。webp 缺失时自动生成，已存在不覆盖"`

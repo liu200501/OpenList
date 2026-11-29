@@ -350,12 +350,27 @@ jobs:
           check("boundary", "纯秒数配置生成 clip.mp4.webp",
                 "clip.mp4.webp" in sec_names, str(sec_names))
 
-          # ------------------------------------------------------------ 5. 开关：thumbnail=false 不自动生成
+          # ------------------------------------------------------------ 5. 开关：disable_video_thumbnail_auto_gen=true 不自动生成（但缩略图仍启用）
+          noauto_add = dict(crypt_add)
+          noauto_add.update({"disable_video_thumbnail_auto_gen": True, "remote_path": "/local/enc-noauto"})
+          ok, _ = api("POST", "/api/admin/storage/create",
+                      {"mount_path": "/crypt-noauto", "driver": "Crypt",
+                       "addition": json.dumps(noauto_add), "order": 3})
+          check("boundary", "创建 /crypt-noauto（禁用自动生成）", ok)
+          check("boundary", "mkdir /crypt-noauto/videos", mkdir("/crypt-noauto/videos"))
+          check("boundary", "上传视频到 /crypt-noauto/videos",
+                upload("/crypt-noauto/videos/clip.mp4", VIDEO, "video/mp4"))
+          thumb_of("/crypt-noauto/videos", "clip.mp4", refresh=True)
+          noauto_names = [o.get("name") for o in listing("/crypt-noauto/videos/.thumbnails")]
+          check("boundary", "禁用自动生成时不生成 .webp",
+                "clip.mp4.webp" not in noauto_names, str(noauto_names))
+
+          # ------------------------------------------------------------ 6. 开关：thumbnail=false 不自动生成
           off_add = dict(crypt_add)
           off_add.update({"thumbnail": False, "remote_path": "/local/enc-off"})
           ok, _ = api("POST", "/api/admin/storage/create",
                       {"mount_path": "/crypt-off", "driver": "Crypt",
-                       "addition": json.dumps(off_add), "order": 3})
+                       "addition": json.dumps(off_add), "order": 4})
           check("boundary", "创建 /crypt-off（thumbnail=false）", ok)
           check("boundary", "mkdir /crypt-off/videos", mkdir("/crypt-off/videos"))
           check("boundary", "上传视频到 /crypt-off/videos",

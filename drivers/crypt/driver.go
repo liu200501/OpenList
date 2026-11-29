@@ -193,7 +193,7 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 		if thumbEnabled {
 			thumbPath := videoThumbVirtualPath(args.ReqPath, name)
 			var thumbObj model.Obj
-			if isVideoThumbnailTarget(true, objRes.IsFolder, name) {
+			if isVideoThumbnailTarget(!d.DisableVideoThumbnailAutoGen, objRes.IsFolder, name) {
 				thumbObj = d.ensureVideoThumbnail(ctx, args.ReqPath, name, objRes)
 			}
 			if thumbObj == nil {
