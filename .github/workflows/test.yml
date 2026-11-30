@@ -61,6 +61,14 @@ jobs:
           PKGS=$(go list ./... | grep -v '/pkg/aria2/rpc$')
           go test $PKGS -count=1 -timeout 20m
 
+      - name: Offline download resilience tests (verbose)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./internal/offline_download/http/ ./internal/offline_download/tool/ \
+            -run 'TestResumable|TestIsRetryable|TestBackoff|TestSleepBackoff' \
+            -v -count=1 -timeout 10m
+
   crypt-upload:
     name: Crypt 上传链路 (race)
     runs-on: ubuntu-latest
