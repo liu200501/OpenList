@@ -1,0 +1,28 @@
+﻿name: SimpleHttp Resilience Verify
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify new tests (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Prepare embedded web assets
+        shell: bash
+        run: |
+          mkdir -p public/dist
+          [ -f public/dist/index.html ] || printf '<!doctype html><title>CI placeholder</title>\n' > public/dist/index.html
+      - name: Run targeted tests verbosely
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./internal/offline_download/http/ ./internal/offline_download/tool/ -run 'TestResumable|TestIsRetryable|TestBackoff|TestSleepBackoff' -v -count=1 -timeout 10m
