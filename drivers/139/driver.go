@@ -1112,7 +1112,7 @@ func (d *Yun139) Put(ctx context.Context, dstDir model.Obj, stream model.FileStr
 
 			err = retry.Do(
 				func() error {
-					partCtx, cancelPart := withUploadRequestTimeout(ctx)
+					partCtx, cancelPart := withPartRequestTimeout(ctx, byteSize)
 					defer cancelPart()
 					if _, err := rd.Seek(0, io.SeekStart); err != nil {
 						return err
@@ -1132,7 +1132,7 @@ func (d *Yun139) Put(ctx context.Context, dstDir model.Obj, stream model.FileStr
 					res, doErr := base.HttpClient.Do(req)
 					if doErr != nil {
 						if partCtx.Err() == context.DeadlineExceeded {
-							return fmt.Errorf("139: upload part (offset %d) timed out after %s: %w", start, uploadRequestTimeout, doErr)
+							return fmt.Errorf("139: upload part (offset %d) timed out after %s: %w", start, partUploadTimeout(byteSize), doErr)
 						}
 						return doErr
 					}

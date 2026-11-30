@@ -1182,10 +1182,24 @@ func (d *Yun139) getGroupCloudHost() string {
 // 静默丢包时会无限期挂起，因此上传请求必须自带短超时。
 const uploadRequestTimeout = 5 * time.Minute
 
-// withUploadRequestTimeout 为一次上传请求派生带硬超时的 context。
-// 若父 ctx 本身已更早取消/超时，同样生效。
-func withUploadRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, uploadRequestTimeout)
+// minUploadThroughput 是超时预算假定的最低上行速度（约 0.33 MiB/s）。
+// 分片越大，需要的传输时间越长；固定超时会让大分片在上行不足时必然超时。
+const minUploadThroughput = 350 * 1024
+
+// partUploadTimeout 按分片大小缩放超时预算：在 5 分钟基数上，
+// 再按「该分片在最低上行速度下需要多久」补足，保证分片大小与超时匹配。
+func partUploadTimeout(partSize int64) time.Duration {
+	needed := time.Duration(partSize/minUploadThroughput) * time.Second
+	if needed <= uploadRequestTimeout {
+		return uploadRequestTimeout
+	}
+	// 额外留 50% 余量，吸收节点抖动而不至于挂太久。
+	return needed + needed/2
+}
+
+// withPartRequestTimeout 按分片大小派生超时，供大分片上传使用。
+func withPartRequestTimeout(ctx context.Context, partSize int64) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, partUploadTimeout(partSize))
 }
 
 func (d *Yun139) uploadPersonalParts(ctx context.Context, partInfos []PartInfo, uploadPartInfos []PersonalPartInfo, ss streamPkg.StreamSectionReader, p *driver.Progress, onPartDone func(partNumber int64)) error {
@@ -1210,7 +1224,7 @@ func (d *Yun139) uploadPersonalParts(ctx context.Context, partInfos []PartInfo, 
 		partDoneStart := p.Done
 		err := retry.Do(
 			func() error {
-				partCtx, cancelPart := withUploadRequestTimeout(ctx)
+				partCtx, cancelPart := withPartRequestTimeout(ctx, partSize)
 				defer cancelPart()
 				p.Done = partDoneStart
 				if _, seekErr := rd.Seek(0, io.SeekStart); seekErr != nil {
@@ -1229,7 +1243,7 @@ func (d *Yun139) uploadPersonalParts(ctx context.Context, partInfos []PartInfo, 
 				res, doErr := base.HttpClient.Do(req)
 				if doErr != nil {
 					if partCtx.Err() == context.DeadlineExceeded {
-						return fmt.Errorf("139: upload part %d timed out after %s: %w", uploadPartInfo.PartNumber, uploadRequestTimeout, doErr)
+						return fmt.Errorf("139: upload part %d timed out after %s: %w", uploadPartInfo.PartNumber, partUploadTimeout(partSize), doErr)
 					}
 					return doErr
 				}
