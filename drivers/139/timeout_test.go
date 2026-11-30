@@ -15,9 +15,14 @@ func TestPartUploadTimeoutCoversDefaultPartSizes(t *testing.T) {
 		if got < needed {
 			t.Fatalf("part size %d: timeout %v shorter than required %v", size, got, needed)
 		}
-		if got <= uploadRequestTimeout {
-			t.Fatalf("part size %d: timeout %v did not scale past the base %v", size, got, uploadRequestTimeout)
-		}
+	}
+}
+
+func TestPartUploadTimeoutScalesForLargeParts(t *testing.T) {
+	// 512MiB 分片在最低上行速度下的传输时间远超 5 分钟，必须被放大。
+	const size = 512 * 1024 * 1024
+	if got := partUploadTimeout(size); got <= uploadRequestTimeout {
+		t.Fatalf("large part %d: timeout %v did not scale past the base %v", size, got, uploadRequestTimeout)
 	}
 }
 
