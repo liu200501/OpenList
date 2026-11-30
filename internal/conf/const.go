@@ -83,6 +83,10 @@ const (
 	Aria2Uri    = "aria2_uri"
 	Aria2Secret = "aria2_secret"
 
+	// simplehttp
+	SimpleHttpMaxRetry      = "simplehttp_max_retry"
+	SimpleHttpRetryInterval = "simplehttp_retry_interval"
+
 	// transmission
 	TransmissionUri      = "transmission_uri"
 	TransmissionSeedtime = "transmission_seedtime"
