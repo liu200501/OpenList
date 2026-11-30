@@ -17,7 +17,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
-	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/torrent"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/tache"
@@ -56,10 +55,9 @@ func (t *TransferTask) Run() error {
 			if err != nil {
 				return err
 			}
-			r, err := rr.RangeRead(t.Ctx(), http_range.Range{Length: t.GetTotalBytes()})
-			if err != nil {
-				return err
-			}
+			// 包装成可重入读取器：中途断线时从已交付偏移续拉，
+			// 上传侧看到的仍然是一条连续完整的流。
+			r := newResumableReader(rr, t.Ctx(), t.GetTotalBytes())
 			name := t.SrcActualPath
 			mimetype := utils.GetMimeType(name)
 			s := &stream.FileStream{
