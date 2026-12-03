@@ -64,6 +64,9 @@ type FsListResp struct {
 	WriteContentBypass bool      `json:"write_content_bypass"`
 	Provider           string    `json:"provider"`
 	DirectUploadTools  []string  `json:"direct_upload_tools,omitempty"`
+	// HasThumbnails 表示当前目录是否有有效的缩略图对象（目前仅 Crypt 驱动填充）。
+	// 前端据此自动切换到网格视图。
+	HasThumbnails bool `json:"has_thumbnails,omitempty"`
 }
 
 func FsListSplit(c *gin.Context) {
@@ -118,10 +121,18 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 	total, objs := pagination(objs, &req.PageReq)
 	provider := "unknown"
 	var directUploadTools []string
+	var hasThumbnails bool
 	if storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{}); err == nil {
 		provider = storage.GetStorage().Driver
 		if canWriteContentAtPath {
 			directUploadTools = op.GetDirectUploadTools(storage)
+		}
+		if provider == "Crypt" {
+			if prober, ok := storage.(interface {
+				HasThumbnails(ctx context.Context, reqPath string) bool
+			}); ok {
+				hasThumbnails = prober.HasThumbnails(c.Request.Context(), reqPath)
+			}
 		}
 	}
 	common.SuccessResp(c, FsListResp{
@@ -133,6 +144,7 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 		WriteContentBypass: common.CanWriteContentBypassUserPerms(meta, reqPath),
 		Provider:           provider,
 		DirectUploadTools:  directUploadTools,
+		HasThumbnails:      hasThumbnails,
 	})
 }
 

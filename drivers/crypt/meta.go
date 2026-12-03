@@ -30,6 +30,10 @@ type Addition struct {
 	// 与 Thumbnail 相互独立：关闭 Thumbnail 时文件夹封面依然生效，只是不读预生成 webp。
 	FolderThumbnail bool `json:"folder_thumbnail" required:"false" default:"false" help:"用文件夹内第一张图片作为文件夹缩略图（每个子文件夹额外列一次目录并探测预生成缩略图；单次列目录最多处理 50 个文件夹）"`
 
+	// AutoImageThumbnail 网格模式下为图片临时生成缩略图，不写入 .thumbnails。
+	AutoImageThumbnail bool `json:"auto_image_thumbnail" default:"false" required:"false" help:"网格模式下为图片临时生成缩略图（不写入 .thumbnails）"`
+	ImageThumbWidth    int  `json:"image_thumb_width" default:"256" required:"false" help:"临时图片缩略图宽度（像素），高度按比例缩放；<=0 时用 256"`
+
 	// 用「禁用」而不是「启用」：老配置的 addition JSON 里没有这个 key，
 	// 反序列化后为 false，正好保持原有的「支持暂停」行为。
 	DisableResumable bool `json:"disable_resumable_upload" default:"false" help:"关闭上传的暂停/继续：不再把密文预先写入临时目录，上传中断后必须从头开始"`

@@ -3,6 +3,7 @@ package crypt
 import (
 	"context"
 	stdpath "path"
+	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -46,6 +47,39 @@ func (d *Crypt) thumbnailPathUnder(dirRemotePath, plainName string) string {
 
 func (d *Crypt) thumbnailDirUnder(dirRemotePath string) string {
 	return stdpath.Join(dirRemotePath, d.cipher.EncryptDirName(thumbnailDirName))
+}
+
+// HasThumbnails 判断 crypt 虚拟目录下是否存在有效的 .thumbnails webp 对象。
+// 供列表接口下发 has_thumbnails 标记，前端据此自动切换到网格视图。
+// 目录不存在或探测失败都当作「没有」，绝不阻断主列表。
+func (d *Crypt) HasThumbnails(ctx context.Context, reqPath string) bool {
+	if !d.Thumbnail || !strings.HasPrefix(reqPath, "/") {
+		return false
+	}
+	dir, err := fs.Get(ctx, reqPath, &fs.GetArgs{NoLog: true})
+	if err != nil || !dir.IsDir() {
+		return false
+	}
+	children, err := fs.List(ctx, d.thumbnailDirUnder(dir.GetPath()),
+		&fs.ListArgs{NoLog: true, SkipHook: true})
+	if err != nil {
+		return false
+	}
+	for _, child := range children {
+		if child.IsDir() {
+			continue
+		}
+		plain := child.GetName()
+		if model.GetObjMask(child)&model.Virtual == 0 {
+			if decrypted, err := d.cipher.DecryptFileName(model.UnwrapObjName(child).GetName()); err == nil {
+				plain = decrypted
+			}
+		}
+		if strings.HasSuffix(plain, thumbnailExt) {
+			return true
+		}
+	}
+	return false
 }
 
 // thumbnailSyncCtx 让缩略图同步始终同步完成、且不触发用户配置的对象更新 hook：

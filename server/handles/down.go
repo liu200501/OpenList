@@ -97,12 +97,17 @@ func redirect(c *gin.Context, link *model.Link) {
 
 func proxy(c *gin.Context, link *model.Link, file model.Obj, proxyRange bool) {
 	defer link.Close()
-	// crypt 缩略图走代理模式：若允许浏览器缓存，.thumbnails 下的 webp 更新后
-	// 可能继续命中 304/旧图。只对缩略图路径禁止缓存，避免影响普通文件下载性能。
-	// 列表 URL 上的 v 版本参数作为第二层兜底。
+	// crypt 缩略图走代理模式：列表 URL 上带 v 版本参数（webp 的 mtime+size），
+	// 内容变化时版本必变，因此带版本的缩略图可以放心交给浏览器长期缓存，
+	// 避免每次预览/翻页都重新走 /d 解密代理。没有版本参数时保持 no-cache，
+	// 兼容手工拼出的裸缩略图 URL。
 	if rawPath, ok := c.Request.Context().Value(conf.PathKey).(string); ok &&
 		strings.Contains(rawPath, "/.thumbnails/") {
-		c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
+		if c.Query("v") != "" {
+			c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			c.Header("Cache-Control", "no-cache")
+		}
 	}
 	var err error
 	if link.URL != "" && setting.GetBool(conf.ForwardDirectLinkParams) {

@@ -87,8 +87,12 @@ func (d *Crypt) Init(ctx context.Context) error {
 	}
 	d.cipher = c
 
-	// 没有索引文件时后台建一次全量索引；有则跳过，避免每次启动都扫盘
-	d.ensureNameMapIndex()
+	// 没有索引文件时后台建一次全量索引；有则跳过，避免每次启动都扫盘。
+	// name_map_scan 开关现在真正生效：关掉后不再后台扫盘，
+	// 避免抢占前台列表的底层 API 配额。
+	if d.NameMapScan {
+		d.ensureNameMapIndex()
+	}
 
 	return nil
 }
@@ -185,7 +189,9 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 			Mask:     mask &^ model.Temp,
 			// discarding hash as it's encrypted
 		}
-		if !thumbEnabled && !(folderThumbEnabled && objRes.IsFolder) {
+		isImage := !objRes.IsFolder && utils.GetFileType(name) == conf.IMAGE
+		autoImageThumb := d.AutoImageThumbnail && isImage
+		if !thumbEnabled && !(folderThumbEnabled && objRes.IsFolder) && !autoImageThumb {
 			result = append(result, objRes)
 			continue
 		}
@@ -206,6 +212,13 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 			if thumbObj != nil {
 				thumb = appendThumbVersion(thumb, videoThumbVersion(thumbObj))
 			}
+			// 图片没有预生成 webp 时，若开启临时缩略图，改用原图 + type=thumb。
+			if isImage && thumbObj == nil && d.AutoImageThumbnail {
+				thumb = signedDownURL(apiURL, stdpath.Join(args.ReqPath, name)) + "&type=thumb"
+			}
+		} else if autoImageThumb {
+			// Thumbnail 关闭但临时缩略图开启：直接指向原图 + type=thumb。
+			thumb = signedDownURL(apiURL, stdpath.Join(args.ReqPath, name)) + "&type=thumb"
 		}
 		objThumb := &model.ObjThumb{
 			Object:    *objRes,
@@ -307,7 +320,43 @@ func (d *Crypt) Get(ctx context.Context, path string) (model.Obj, error) {
 // https://github.com/rclone/rclone/blob/v1.67.0/backend/crypt/cipher.go#L37
 const fileHeaderSize = 32
 
-func (d *Crypt) Link(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+func (d *Crypt) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+	// 网格视图的临时图片缩略图：解密流读出来缩放后直接返回，不写 .thumbnails。
+	if args.Type == "thumb" && d.AutoImageThumbnail &&
+		utils.GetFileType(file.GetName()) == conf.IMAGE && !file.IsDir() {
+		remoteStorage, remoteActualPath, err := op.GetStorageAndActualPath(file.GetPath())
+		if err != nil {
+			return nil, err
+		}
+		remoteLink, remoteFile, err := op.Link(ctx, remoteStorage, remoteActualPath, model.LinkArgs{})
+		if err != nil {
+			return nil, err
+		}
+		defer remoteLink.Close()
+		size := remoteLink.ContentLength
+		if size <= 0 && remoteFile != nil {
+			size = remoteFile.GetSize()
+		}
+		decSize, derr := d.cipher.DecryptedSize(size)
+		if derr == nil && decSize > 0 {
+			size = decSize
+		}
+		rrf, err := stream.GetRangeReaderFromLink(size, remoteLink)
+		if err != nil {
+			return nil, err
+		}
+		decryptedRR := stream.RangeReaderFunc(func(c context.Context, hr http_range.Range) (io.ReadCloser, error) {
+			return d.cipher.DecryptDataSeek(c, func(c2 context.Context, off, lim int64) (io.ReadCloser, error) {
+				return rrf.RangeRead(c2, http_range.Range{Start: off, Length: lim})
+			}, hr.Start, hr.Length)
+		})
+		key := imageThumbCacheKey(d.GetStorage().ID, file.GetPath(), d.ImageThumbWidth)
+		data, err := buildTempImageThumb(ctx, key, decryptedRR, size, d.ImageThumbWidth)
+		if err != nil {
+			return nil, err
+		}
+		return wrappedThumbLink(data), nil
+	}
 	remoteStorage, remoteActualPath, err := op.GetStorageAndActualPath(file.GetPath())
 	if err != nil {
 		return nil, err
@@ -370,14 +419,28 @@ func (d *Crypt) Link(ctx context.Context, file model.Obj, _ model.LinkArgs) (*mo
 		}
 		return remoteReader, nil
 	}
+	decryptedRR := stream.RangeReaderFunc(func(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
+		readSeeker, err := d.cipher.DecryptDataSeek(ctx, rangeReaderFunc, httpRange.Start, httpRange.Length)
+		if err != nil {
+			return nil, err
+		}
+		return readSeeker, nil
+	})
+	// 明文（解密后）64KB 块缓存：播放器/转码探测会反复读相同块，命中后不再走远端。
+	// key 带文件身份，文件替换后自动失效；mtime 为 0 时以 0 参与 key（仍按路径+大小区分）。
+	plainSize, derr := d.cipher.DecryptedSize(remoteSize)
+	if derr != nil || plainSize <= 0 {
+		plainSize = remoteSize
+	}
+	cacheKey := cryptBlockKey{
+		storageID: d.GetStorage().ID,
+		path:      file.GetPath(),
+		size:      plainSize,
+		modTime:   file.ModTime().UnixNano(),
+	}
+	cachedRR := cachedBlockRangeReader(cacheKey, decryptedRR, plainSize)
 	return &model.Link{
-		RangeReader: stream.RangeReaderFunc(func(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
-			readSeeker, err := d.cipher.DecryptDataSeek(ctx, rangeReaderFunc, httpRange.Start, httpRange.Length)
-			if err != nil {
-				return nil, err
-			}
-			return readSeeker, nil
-		}),
+		RangeReader:      cachedRR,
 		SyncClosers:      utils.NewSyncClosers(remoteLink),
 		RequireReference: remoteLink.RequireReference,
 	}, nil
