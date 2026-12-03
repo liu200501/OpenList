@@ -60,26 +60,8 @@ func (d *Crypt) HasThumbnails(ctx context.Context, reqPath string) bool {
 	if err != nil || !dir.IsDir() {
 		return false
 	}
-	children, err := fs.List(ctx, d.thumbnailDirUnder(dir.GetPath()),
-		&fs.ListArgs{NoLog: true, SkipHook: true})
-	if err != nil {
-		return false
-	}
-	for _, child := range children {
-		if child.IsDir() {
-			continue
-		}
-		plain := child.GetName()
-		if model.GetObjMask(child)&model.Virtual == 0 {
-			if decrypted, err := d.cipher.DecryptFileName(model.UnwrapObjName(child).GetName()); err == nil {
-				plain = decrypted
-			}
-		}
-		if strings.HasSuffix(plain, thumbnailExt) {
-			return true
-		}
-	}
-	return false
+	// 与 List 共享短 TTL 缓存，避免 FsList 时多一次底层 .thumbnails 列举。
+	return d.listThumbIndex(ctx, dir.GetPath(), false).hasValid
 }
 
 // thumbnailSyncCtx 让缩略图同步始终同步完成、且不触发用户配置的对象更新 hook：

@@ -128,26 +128,11 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 	folderThumbEnabled := d.FolderThumbnail && hasReqPath
 	apiURL := common.GetApiUrl(ctx)
 
-	// 一次性读取底层 .thumbnails 目录，建立「明文文件名 -> webp 对象」映射。
-	// 这样每个文件既能拿到用于缓存刷新的版本号，也无需逐个探测对象是否存在。
+	// 读取底层 .thumbnails 目录建立「明文文件名 -> webp 对象」映射（短 TTL 缓存，
+	// 与 HasThumbnails 共享，避免每次列目录都多一次底层列举）。
 	thumbObjs := make(map[string]model.Obj)
 	if thumbEnabled {
-		if children, err := fs.List(ctx, d.thumbnailDirUnder(remoteFullPath), &fs.ListArgs{NoLog: true, SkipHook: true}); err == nil {
-			for _, child := range children {
-				if child.IsDir() {
-					continue
-				}
-				plain := child.GetName()
-				if model.GetObjMask(child)&model.Virtual == 0 {
-					if decrypted, err := d.cipher.DecryptFileName(model.UnwrapObjName(child).GetName()); err == nil {
-						plain = decrypted
-					}
-				}
-				if strings.HasSuffix(plain, thumbnailExt) {
-					thumbObjs[strings.TrimSuffix(plain, thumbnailExt)] = child
-				}
-			}
-		}
+		thumbObjs = d.listThumbIndex(ctx, remoteFullPath, args.Refresh).byName
 	}
 
 	result := make([]model.Obj, 0, len(objs))

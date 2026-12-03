@@ -43,6 +43,8 @@ func GetArchiveMeta(ctx context.Context, storage driver.Driver, path string, arg
 		if m.Expiration != nil {
 			archiveMetaCache.Set(key, m, gocache.WithEx[*model.ArchiveMetaProvider](*m.Expiration))
 		}
+		// meta 重建后清掉旧成员索引，避免成员增删后仍按旧表快速失败。
+		invalidateArchiveMemberIndex(storage, path)
 		return m, nil
 	}
 	// if storage.Config().NoLinkSingleflight {

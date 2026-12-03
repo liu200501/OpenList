@@ -134,10 +134,67 @@ func (c *cryptBlockCache) lruMoveToFront(e *cryptBlockCacheEntry) {
 	c.lruPushFront(e)
 }
 
+const (
+	prefetchHeadBytes = 8 << 20  // 首部预取 8MB
+	prefetchTailBytes = 1 << 20  // 尾部预取 1MB（MP4 moov 常在末尾）
+)
+
+// prefetchOnce 保证每个 Link（每次播放/探测）只启动一次后台预取。
+// 预取失败静默忽略：块缓存本身按需拉取，预取只是加速。
+func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size int64) {
+	prefetch := func(start, end int64) {
+		if end > size {
+			end = size
+		}
+		for off := start; off < end; off += cryptBlockSize {
+			idx := off / cryptBlockSize
+			if _, ok := blockCacheGet(key, idx); ok {
+				continue
+			}
+			blockStart := idx * cryptBlockSize
+			blockEnd := blockStart + cryptBlockSize
+			if blockEnd > size {
+				blockEnd = size
+			}
+			flightKey := keyString(key, idx)
+			_, _, _ = blockFlight.Do(flightKey, func() ([]byte, error) {
+				if b, ok := blockCacheGet(key, idx); ok {
+					return b, nil
+				}
+				rc, err := base.RangeRead(context.Background(), http_range.Range{Start: blockStart, Length: blockEnd - blockStart})
+				if err != nil {
+					return nil, err
+				}
+				defer rc.Close()
+				b, err := io.ReadAll(rc)
+				if err != nil {
+					return nil, err
+				}
+				blockCachePut(key, idx, b)
+				return b, nil
+			})
+		}
+	}
+	go func() {
+		// 首部 8MB：播放器 probe/moov/首帧通常都在这里。
+		prefetch(0, prefetchHeadBytes)
+		// 尾部 1MB：moov 在末尾的 MP4，faststart 前的常见布局。
+		if size > prefetchHeadBytes {
+			tailStart := size - prefetchTailBytes
+			if tailStart < prefetchHeadBytes {
+				tailStart = prefetchHeadBytes
+			}
+			prefetch(tailStart, size)
+		}
+	}()
+}
+
 // cachedBlockRangeReader 用块缓存包住解密 RangeReader。
 // base 是 crypt.Link 里已经解密好的 RangeReader。
 func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size int64) model.RangeReaderIF {
+	var once sync.Once
 	return stream.RangeReaderFunc(func(ctx context.Context, hr http_range.Range) (io.ReadCloser, error) {
+		once.Do(func() { prefetchBlocks(key, base, size) })
 		start := hr.Start
 		if start < 0 {
 			start = 0

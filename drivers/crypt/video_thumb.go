@@ -160,9 +160,12 @@ func (d *Crypt) generateVideoThumbnail(ctx context.Context, reqDir, name string,
 		return nil, errors.New("video link does not support range reader")
 	}
 
-	// 把解密流落到临时文件：ffprobe 探测时长、ffmpeg 取帧都需要可 seek 的文件。
-	// obj.GetSize() 是解密后的明文大小。分块读取，不整段载入内存。
-	tmp, err := d.videoTempFile(genCtx, link.RangeReader, obj.GetSize(), stdpath.Ext(obj.GetName()))
+	// 先只读取头尾各若干 MB 到稀疏临时文件，绝大多数容器（含 moov 在尾部的 MP4）
+	// 用局部数据即可完成时长探测与取帧，避免把整个视频下载落盘。
+	// 局部失败时回退到全量落盘，保证兼容性。
+	size := obj.GetSize()
+	ext := stdpath.Ext(obj.GetName())
+	tmp, err := videoPartialTempFile(genCtx, link.RangeReader, size, ext)
 	if err != nil {
 		return nil, err
 	}
@@ -171,20 +174,25 @@ func (d *Crypt) generateVideoThumbnail(ctx context.Context, reqDir, name string,
 		_ = os.Remove(tmp.Name())
 	}()
 
-	// 探测时长（百分比定位必须；纯秒数时用于截断到末尾）。
-	duration, err := probeVideoDuration(tmp.Name())
-	if err != nil {
-		// 纯秒数定位不依赖时长，探测失败只记 debug 后继续。
-		log.Debugf("[crypt] video thumbnail: probe duration [%s] failed: %v", obj.GetName(), err)
+	webp, frameErr := d.frameFromTemp(tmp.Name())
+	// 稀疏文件未覆盖的中部数据会被 ffmpeg 读成黑帧，表现为 webp 异常小；
+	// 这类"成功但空白"的结果同样要回退全量，避免写坏缩略图。
+	if frameErr == nil && len(webp) < 2048 {
+		frameErr = errors.New("suspiciously small webp from partial read")
 	}
-	ss, err := d.thumbSeekSeconds(duration)
-	if err != nil {
-		return nil, err
-	}
-
-	webp, err := ffmpegWebpFromFile(tmp.Name(), ss)
-	if err != nil {
-		return nil, err
+	if frameErr != nil {
+		log.Debugf("[crypt] video thumbnail: partial read failed for [%s], fallback to full: %v", obj.GetName(), frameErr)
+		full, ferr := d.videoTempFile(genCtx, link.RangeReader, size, ext)
+		if ferr != nil {
+			return nil, ferr
+		}
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		tmp = full
+		webp, frameErr = d.frameFromTemp(tmp.Name())
+		if frameErr != nil {
+			return nil, frameErr
+		}
 	}
 
 	thumbDir := stdpath.Join(reqDir, thumbnailDirName)
@@ -204,6 +212,81 @@ func (d *Crypt) generateVideoThumbnail(ctx context.Context, reqDir, name string,
 	}
 	// 返回刚写入的对象，列表可立即给 URL 加版本号，无需再查一次远端。
 	return &model.Object{Path: thumbPath, Size: int64(len(webp)), Modified: time.Now()}, nil
+}
+
+// frameFromTemp 从本地临时视频文件探测时长并按配置位置取一帧 WEBP。
+func (d *Crypt) frameFromTemp(tmpPath string) ([]byte, error) {
+	duration, err := probeVideoDuration(tmpPath)
+	if err != nil {
+		// 纯秒数定位不依赖时长，探测失败只记 debug 后继续。
+		log.Debugf("[crypt] video thumbnail: probe duration [%s] failed: %v", tmpPath, err)
+	}
+	ss, err := d.thumbSeekSeconds(duration)
+	if err != nil {
+		return nil, err
+	}
+	return ffmpegWebpFromFile(tmpPath, ss)
+}
+
+// videoPartialTempFile 只读取视频头尾各 videoThumbPartialBytes 到稀疏临时文件：
+// 头部覆盖 ftyp/moov 前置信息，尾部覆盖 moov 在末尾的常见 MP4 布局。
+// 这样首帧生成不再需要下载整个视频；容器若把关键帧放在中部导致取帧失败，
+// 调用方会回退到全量 videoTempFile。
+func videoPartialTempFile(ctx context.Context, rr model.RangeReaderIF, size int64, ext string) (*os.File, error) {
+	const videoThumbPartialBytes = 4 << 20 // 头尾各 4 MiB
+	f, err := os.CreateTemp("", "openlist-video-thumb-*"+ext)
+	if err != nil {
+		return nil, fmt.Errorf("create temp video: %w", err)
+	}
+	fail := func(err error) (*os.File, error) {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	if err := f.Truncate(size); err != nil {
+		return fail(err)
+	}
+	copyRange := func(start, length int64) error {
+		if start >= size || length <= 0 {
+			return nil
+		}
+		if start+length > size {
+			length = size - start
+		}
+		rc, err := rr.RangeRead(ctx, http_range.Range{Start: start, Length: length})
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		_, err = f.WriteAt(ioReadAll(rc), start)
+		return err
+	}
+	head := int64(videoThumbPartialBytes)
+	if size < head {
+		head = size
+	}
+	if err := copyRange(0, head); err != nil {
+		return fail(err)
+	}
+	if size > int64(videoThumbPartialBytes) {
+		tailStart := size - int64(videoThumbPartialBytes)
+		if tailStart < head {
+			tailStart = head
+		}
+		if err := copyRange(tailStart, size-tailStart); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fail(err)
+	}
+	return f, nil
+}
+
+// ioReadAll 读尽 reader（cc 使用独立 helper 便于未来加预算上限）。
+func ioReadAll(rc io.Reader) []byte {
+	buf, _ := io.ReadAll(rc)
+	return buf
 }
 
 // videoTempFile 把解密后的分段数据写入临时文件并回到开头。

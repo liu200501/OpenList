@@ -13,6 +13,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -200,6 +201,11 @@ func openCachedExtract(e *extractedFile) (io.ReadCloser, int64, error) {
 
 // extractToTempFile 真正执行一次解压，把内容完整写入临时文件。
 func extractToTempFile(ctx context.Context, storage driver.Driver, path string, args model.ArchiveInnerArgs) (*cachedExtract, error) {
+	// 成员索引快速失败：若已从缓存的归档 meta 建立索引，且成员明确不存在，
+	// 直接返回，不再触发 Link + 远端 Range + 解密 + 中央目录解析。
+	if _, found, hasIndex := lookupArchiveMember(ctx, storage, path, args.InnerPath); hasIndex && !found {
+		return nil, errs.ObjectNotFound
+	}
 	_, t, ss, err := GetArchiveToolAndStream(ctx, storage, path, args.LinkArgs)
 	if err != nil {
 		return nil, err
