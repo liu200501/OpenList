@@ -11,6 +11,7 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -33,6 +34,11 @@ const (
 
 // videoThumbG deduplicates concurrent generation for the same virtual thumbnail path.
 var videoThumbG singleflight.Group[model.Obj]
+
+// videoThumbQueued 记录已经投递到后台生成的缩略图，避免每次 List 都重复起 goroutine。
+// key 与 ensureVideoThumbnail 相同：storageID|virtualPath；生成结束后清理，失败也清理，
+// 以便下次列目录可以重试。
+var videoThumbQueued sync.Map
 
 // videoThumbVirtualPath returns the virtual plaintext path of a video's webp.
 func videoThumbVirtualPath(reqDir, name string) string {
@@ -104,6 +110,38 @@ func (d *Crypt) ensureVideoThumbnail(ctx context.Context, reqDir, name string, o
 		return nil // 生成失败不阻断列目录，仍返回原配置 URL
 	}
 	return thumbObj
+}
+
+// ensureVideoThumbnailAsync 只同步探测已存在的 webp；缺失时把生成任务投递到后台，
+// 立即返回 nil。列表请求因此不再等待远端下载 + ffprobe + ffmpeg。
+//
+// 后台任务使用 context.WithoutCancel，避免列目录请求结束（用户翻页/关闭页面）后
+// 生成被取消；超时仍由 generateVideoThumbnail 内部的 videoThumbListTimeout 控制。
+// videoThumbQueued 保证同一路径只排队一次；任务结束后删除标记，失败下次可重试。
+func (d *Crypt) ensureVideoThumbnailAsync(ctx context.Context, reqDir, name string, obj model.Obj) model.Obj {
+	thumbPath := videoThumbVirtualPath(reqDir, name)
+	if existing, err := fs.Get(ctx, thumbPath, &fs.GetArgs{NoLog: true}); err == nil {
+		return existing
+	}
+	key := fmt.Sprintf("%d|%s", d.GetStorage().ID, thumbPath)
+	if _, loaded := videoThumbQueued.LoadOrStore(key, struct{}{}); loaded {
+		return nil
+	}
+	go func() {
+		defer videoThumbQueued.Delete(key)
+		genCtx := context.WithoutCancel(ctx)
+		_, err, _ := videoThumbG.Do(key, func() (model.Obj, error) {
+			// 并发请求可能已经生成好了。
+			if existing, err := fs.Get(genCtx, thumbPath, &fs.GetArgs{NoLog: true}); err == nil {
+				return existing, nil
+			}
+			return d.generateVideoThumbnail(genCtx, reqDir, name, obj, thumbPath)
+		})
+		if err != nil {
+			log.Warnf("[crypt] video thumbnail: async generate [%s] failed: %v", thumbPath, err)
+		}
+	}()
+	return nil
 }
 
 // generateVideoThumbnail 从解密后的视频流取一帧编码为 WEBP，再经 crypt 虚拟路径写回。

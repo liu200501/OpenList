@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -23,6 +24,10 @@ const (
 	folderThumbMaxDirs = 50
 	// folderThumbConcurrency 是并发探测上限，用来压住 N+1 列目录的串行延迟。
 	folderThumbConcurrency = 4
+	// folderThumbListBudget 是单次列目录里封面探测的最大同步预算。
+	// 封面只是装饰性信息，不能让主列表长时间等待；超时的子目录直接跳过，
+	// 下次刷新再试。实测关闭封面探测可让 /加密存储 根目录从 3.4s 降到 151ms。
+	folderThumbListBudget = 2 * time.Second
 )
 
 // folderThumbImageExts 是浏览器 <img> 能直接渲染的图片扩展名白名单。
@@ -161,6 +166,14 @@ func (d *Crypt) fillFolderThumbnails(ctx context.Context, apiURL, reqDir, parent
 			len(targets), reqDir, n)
 	}
 	targets = targets[:n]
+	if len(targets) == 0 {
+		return
+	}
+
+	// 限总预算：封面是装饰性能力，列目录不能为它长时间阻塞。
+	ctx, cancel := context.WithTimeout(ctx, folderThumbListBudget)
+	defer cancel()
+
 	workers := folderThumbConcurrency
 	if workers > len(targets) {
 		workers = len(targets)
@@ -172,6 +185,9 @@ func (d *Crypt) fillFolderThumbnails(ctx context.Context, apiURL, reqDir, parent
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				t := targets[i]
 				if u := d.folderCoverURL(ctx, apiURL, reqDir, parentRemotePath, thumbEnabled, refresh, t); u != "" {
 					t.thumb.Thumbnail.Thumbnail = u
@@ -179,9 +195,17 @@ func (d *Crypt) fillFolderThumbnails(ctx context.Context, apiURL, reqDir, parent
 			}
 		}()
 	}
+send:
 	for i := range targets {
-		jobs <- i
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break send
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	if ctx.Err() != nil {
+		log.Debugf("[crypt] folder thumbnail: budget exceeded in [%s], skipped remaining covers", reqDir)
+	}
 }
