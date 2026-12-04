@@ -19,8 +19,7 @@ import (
 
 func TestMain(m *testing.M) {
 	// 正常运行由 bootstrap 初始化全局配置，这里只需要在所有测试开始前
-	// 一次性给定临时目录。namemap 的定时落盘 goroutine 会读 conf.Conf，
-	// 若测试中途改写它就会形成数据竞争，因此整个进程生命周期内不再写回。
+	// 一次性给定临时目录，整个进程生命周期内不再写回。
 	if conf.Conf == nil {
 		root, err := os.MkdirTemp("", "openlist-crypt-test-")
 		if err != nil {

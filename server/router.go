@@ -46,8 +46,6 @@ func Init(e *gin.Engine) {
 
 	downloadLimiter := middlewares.DownloadRateLimiter(stream.ClientDownloadLimit)
 	signCheck := middlewares.Down(sign.Verify)
-	// crypt 明文/密文对照页，签名规则与 /d 一致
-	g.GET("/cryptmap/:id", handles.CryptNameMap)
 	g.GET("/d/*path", middlewares.PathParse, signCheck, downloadLimiter, handles.Down)
 	g.GET("/p/*path", middlewares.PathParse, signCheck, downloadLimiter, handles.Proxy)
 	g.HEAD("/d/*path", middlewares.PathParse, signCheck, handles.Down)
@@ -201,8 +199,6 @@ func admin(g *gin.RouterGroup) {
 	storage.GET("/collect/list", handles.ListCollects)
 	storage.POST("/collect/remove", handles.RemoveFavorite)
 	storage.GET("/collect/folders", handles.ListFineFavoriteFolders)
-	// crypt 存储的明文/密文对照页地址（带签名）
-	storage.GET("/namemap", handles.CryptNameMapLink)
 
 	driver := g.Group("/driver")
 	driver.GET("/list", handles.ListDriverInfo)

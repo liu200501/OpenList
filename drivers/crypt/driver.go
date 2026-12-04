@@ -87,13 +87,6 @@ func (d *Crypt) Init(ctx context.Context) error {
 	}
 	d.cipher = c
 
-	// 没有索引文件时后台建一次全量索引；有则跳过，避免每次启动都扫盘。
-	// name_map_scan 开关现在真正生效：关掉后不再后台扫盘，
-	// 避免抢占前台列表的底层 API 配额。
-	if d.NameMapScan {
-		d.ensureNameMapIndex()
-	}
-
 	return nil
 }
 
@@ -223,9 +216,6 @@ func (d *Crypt) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([
 		d.fillFolderThumbnails(ctx, apiURL, args.ReqPath, remoteFullPath,
 			thumbEnabled, args.Refresh, folderTargets)
 	}
-
-	// 记录明文名与云盘上密文名的对应关系，供对照页展示（异步落盘、自动防抖）
-	d.recordNameMap(args.ReqPath, remoteActualOf(remoteFullPath), result)
 
 	return result, nil
 }
@@ -438,17 +428,12 @@ func (d *Crypt) MakeDir(ctx context.Context, parentDir model.Obj, dirName string
 	}
 	encryptedName := d.cipher.EncryptDirName(dirName)
 	err = op.MakeDir(ctx, remoteStorage, stdpath.Join(remoteActualPath, encryptedName))
-	if err == nil {
-		d.refreshNameMapDir(parentDir.GetPath())
-	}
 	return err
 }
 
 func (d *Crypt) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	_, err := fs.Move(ctx, srcObj.GetPath(), dstDir.GetPath())
 	if err == nil {
-		d.refreshNameMapDir(stdpath.Dir(srcObj.GetPath()))
-		d.refreshNameMapDir(dstDir.GetPath())
 		d.syncThumbnailMove(ctx, srcObj, dstDir.GetPath(), false)
 	}
 	return err
@@ -467,7 +452,6 @@ func (d *Crypt) Rename(ctx context.Context, srcObj model.Obj, newName string) er
 	}
 	err = op.Rename(ctx, remoteStorage, remoteActualPath, newEncryptedName)
 	if err == nil {
-		d.refreshNameMapDir(stdpath.Dir(srcObj.GetPath()))
 		d.syncThumbnailRename(ctx, srcObj, newName)
 	}
 	return err
@@ -476,7 +460,6 @@ func (d *Crypt) Rename(ctx context.Context, srcObj model.Obj, newName string) er
 func (d *Crypt) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 	_, err := fs.Copy(ctx, srcObj.GetPath(), dstDir.GetPath())
 	if err == nil {
-		d.refreshNameMapDir(dstDir.GetPath())
 		d.syncThumbnailMove(ctx, srcObj, dstDir.GetPath(), true)
 	}
 	return err
@@ -489,7 +472,6 @@ func (d *Crypt) Remove(ctx context.Context, obj model.Obj) error {
 	}
 	err = op.Remove(ctx, remoteStorage, remoteActualPath)
 	if err == nil {
-		d.refreshNameMapDir(stdpath.Dir(obj.GetPath()))
 		d.syncThumbnailRemove(ctx, obj)
 	}
 	return err
@@ -570,10 +552,6 @@ func (d *Crypt) Put(ctx context.Context, dstDir model.Obj, streamer model.FileSt
 	if cleanup != nil {
 		// 上传成功就释放密文缓存；失败则保留，供下次续传复用同一份字节
 		cleanup(err == nil)
-	}
-	if err == nil {
-		// 新文件立刻进索引，不用再手动点进这个目录
-		d.refreshNameMapDir(dstDir.GetPath())
 	}
 	return err
 }

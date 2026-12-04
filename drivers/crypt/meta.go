@@ -39,10 +39,6 @@ type Addition struct {
 	DisableResumable bool `json:"disable_resumable_upload" default:"false" help:"关闭上传的暂停/继续：不再把密文预先写入临时目录，上传中断后必须从头开始"`
 
 	ShowHidden bool `json:"show_hidden"  default:"true" required:"false" help:"显示隐藏的目录与文件"`
-
-	// 后台全量扫描，生成完整的「明文 ↔ 密文」索引（不必逐层浏览）。
-	// 打开后每次存储加载会在后台遍历整棵目录树；大容量存储会持续较久。
-	NameMapScan bool `json:"name_map_scan" default:"true" required:"false" help:"启动时在后台建立完整的明文/密文名称对照索引（大容量存储会较慢）"`
 }
 
 var config = driver.Config{
