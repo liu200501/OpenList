@@ -22,8 +22,8 @@ import (
 //
 // 缓存是全局的，key 带存储 ID + 密文路径 + 大小 + mtime，文件变化自动失效。
 const (
-	cryptBlockSize    int64 = 64 << 10 // 64 KiB，与 rclone crypt blockDataSize 一致
-	cryptBlockMaxBytes      = 128 << 20 // 全局缓存上限 128 MiB
+	cryptBlockSize     int64 = 64 << 10  // 64 KiB，与 rclone crypt blockDataSize 一致
+	cryptBlockMaxBytes       = 128 << 20 // 全局缓存上限 128 MiB
 )
 
 type cryptBlockKey struct {
@@ -135,45 +135,26 @@ func (c *cryptBlockCache) lruMoveToFront(e *cryptBlockCacheEntry) {
 }
 
 const (
-	prefetchHeadBytes = 8 << 20  // 首部预取 8MB
-	prefetchTailBytes = 1 << 20  // 尾部预取 1MB（MP4 moov 常在末尾）
+	prefetchHeadBytes = 8 << 20 // 首部预取 8MB
+	prefetchTailBytes = 1 << 20 // 尾部预取 1MB（MP4 moov 常在末尾）
 )
 
-// prefetchOnce 保证每个 Link（每次播放/探测）只启动一次后台预取。
-// 预取失败静默忽略：块缓存本身按需拉取，预取只是加速。
+// prefetchBlocks 后台预取首/尾若干块。
+//
+// 注意：这里必须走 fetchMissingRuns 的合并请求路径，不能逐块 RangeRead。
+// 逐块预取 8MiB 会产生 128 次串行 HTTP 往返，既慢又会和前台的首段请求
+// 争抢同一 singleflight key，实测把压缩包首图拖到 14 秒以上。
 func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size int64) {
 	prefetch := func(start, end int64) {
 		if end > size {
 			end = size
 		}
-		for off := start; off < end; off += cryptBlockSize {
-			idx := off / cryptBlockSize
-			if _, ok := blockCacheGet(key, idx); ok {
-				continue
-			}
-			blockStart := idx * cryptBlockSize
-			blockEnd := blockStart + cryptBlockSize
-			if blockEnd > size {
-				blockEnd = size
-			}
-			flightKey := keyString(key, idx)
-			_, _, _ = blockFlight.Do(flightKey, func() ([]byte, error) {
-				if b, ok := blockCacheGet(key, idx); ok {
-					return b, nil
-				}
-				rc, err := base.RangeRead(context.Background(), http_range.Range{Start: blockStart, Length: blockEnd - blockStart})
-				if err != nil {
-					return nil, err
-				}
-				defer rc.Close()
-				b, err := io.ReadAll(rc)
-				if err != nil {
-					return nil, err
-				}
-				blockCachePut(key, idx, b)
-				return b, nil
-			})
+		if end <= start {
+			return
 		}
+		firstIdx := start / cryptBlockSize
+		lastIdx := (end - 1) / cryptBlockSize
+		fetchMissingRuns(key, base, size, firstIdx, lastIdx)
 	}
 	go func() {
 		// 首部 8MB：播放器 probe/moov/首帧通常都在这里。
@@ -209,6 +190,11 @@ func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size in
 		end := start + length
 		firstBlock := start / cryptBlockSize
 		lastBlock := (end - 1) / cryptBlockSize
+
+		// 先把连续缺失的块合并成较大的远端 Range 一次拉完，避免逐块 64KiB
+		// 串行请求。压缩包/大文件顺序读取时，逐块请求会产生上百次 HTTP 往返
+		// （实测读 4MiB = 64 次请求，每段要 11~16 秒），合并后次数下降到个位数。
+		fetchMissingRuns(key, base, size, firstBlock, lastBlock)
 
 		buf := make([]byte, 0, length)
 		for idx := firstBlock; idx <= lastBlock; idx++ {
@@ -264,8 +250,89 @@ func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size in
 	})
 }
 
+// keyString 生成块级 singleflight key。
 func keyString(k cryptBlockKey, idx int64) string {
 	return strconv.FormatUint(uint64(k.storageID), 10) + "|" + k.path + "|" +
 		strconv.FormatInt(k.size, 10) + "|" + strconv.FormatInt(k.modTime, 10) +
 		"|" + strconv.FormatInt(idx, 10)
+}
+
+// fetchMissingRuns 扫描 [firstBlock, lastBlock] 区间内所有未缓存的块，把连续缺失的
+// 块合并成一次远端 RangeRead，拉回来后再按 64KiB 拆开写入块缓存。
+//
+// 动机：原有逻辑对每个块单独 RangeRead，读 4MiB 需要 64 次串行 HTTP 往返；
+// 在 139 这类高延迟直链上单次约 200ms，累计就是 11~16 秒。合并后同样 4MiB
+// 只需 1 次请求，往返开销从 O(块数) 降到 O(连续段数)。
+func fetchMissingRuns(key cryptBlockKey, base model.RangeReaderIF, size, firstBlock, lastBlock int64) {
+	idx := firstBlock
+	for idx <= lastBlock {
+		// 跳过已缓存的块，找到缺失起点。
+		if _, ok := blockCacheGet(key, idx); ok {
+			idx++
+			continue
+		}
+		runStart := idx
+		// 合并后续连续缺失的块。
+		for idx+1 <= lastBlock {
+			if _, ok := blockCacheGet(key, idx+1); ok {
+				break
+			}
+			idx++
+		}
+		runEnd := idx // 含
+
+		startOff := runStart * cryptBlockSize
+		endOff := (runEnd + 1) * cryptBlockSize
+		if endOff > size {
+			endOff = size
+		}
+		if endOff <= startOff {
+			idx++
+			continue
+		}
+		// 用 runStart 的 flight key 保证同一段并发只拉一次。
+		flightKey := keyString(key, runStart)
+		_, _, _ = blockFlight.Do(flightKey, func() ([]byte, error) {
+			// 进入临界区后复查：可能已被其它请求填好。
+			missing := false
+			for i := runStart; i <= runEnd; i++ {
+				if _, ok := blockCacheGet(key, i); !ok {
+					missing = true
+					break
+				}
+			}
+			if !missing {
+				return nil, nil
+			}
+			rc, err := base.RangeRead(context.Background(), http_range.Range{
+				Start:  startOff,
+				Length: endOff - startOff,
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(data)) != endOff-startOff {
+				return nil, io.ErrUnexpectedEOF
+			}
+			// 按块拆开写缓存。
+			for i := runStart; i <= runEnd; i++ {
+				bs := (i - runStart) * cryptBlockSize
+				be := bs + cryptBlockSize
+				if be > int64(len(data)) {
+					be = int64(len(data))
+				}
+				if bs >= int64(len(data)) || be <= bs {
+					break
+				}
+				blockCachePut(key, i, data[bs:be])
+			}
+			return nil, nil
+		})
+		idx = runEnd + 1
+	}
 }
