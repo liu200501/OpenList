@@ -38,8 +38,16 @@ const (
 
 var (
 	// 块大小与容量上限用变量，方便单测用小数值覆盖。
-	archivePlainChunkSize int64 = 1 << 20               // 1 MiB
+	archivePlainChunkSize int64 = 1 << 20                // 1 MiB
 	archivePlainMaxBytes  int64 = 2 * 1024 * 1024 * 1024 // 2 GiB
+	// archivePlainFetchConcurrency 是首次拉取明文块的并发度。
+	// 实测 139 直链对并发敏感：8 并发配合 4MiB 分段最优（首图整包约 3s）；
+	// 提到 16 并发/2MiB 反而因远端限流退化，故保持 8。
+	archivePlainFetchConcurrency = 8
+	// archivePlainMaxSegmentSize 限制单次远端 Range 的长度。
+	// 连续块合并后的巨段（首图常需整包 40MB）若不分片，就只有一个 goroutine
+	// 在拉，实测串行拉整包要 150s；切到 4MiB 后配合 8 并发降到数秒。
+	archivePlainMaxSegmentSize int64 = 4 << 20 // 4 MiB
 	// 单个压缩包超过该大小不建明文块缓存（稀疏文件占用大、收益下降），
 	// 退回原有「单图解压缓存」链路。
 	archivePlainMaxFileSize int64 = 512 * 1024 * 1024 // 512 MiB
@@ -282,12 +290,48 @@ func (s *archivePlainStore) enforceLimitLocked(protected string, cleanups *[]arc
 type archivePlainRangeReader struct {
 	key  string
 	size int64
-	ctx  context.Context
+	ctx  context.Context // 仅用于响应等待时的取消，不用于底层块拉取
+}
+
+// 明文块缓存跨请求共享：底层块拉取不能被某个 /ae 请求的取消打断，
+// 否则翻页/退出会让正在拉取的块失败，其它等待请求被迫重拉，形成
+// "context canceled" 连锁。因此块拉取用独立后台 context + 超时。
+const (
+	archivePlainFetchTimeout = 180 * time.Second
+	archivePlainFetchRetries = 2
+)
+
+func backgroundFetchCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), archivePlainFetchTimeout)
 }
 
 // fetchSegment 从底层拉取 [start, end) 写入稀疏文件。end 已按文件大小收敛。
+// 失败时做退避重试；只有全部尝试都失败才把错误返回给等待中的 /ae 请求。
 func (r *archivePlainRangeReader) fetchSegment(e *archivePlainEntry, start, end int64) error {
-	rc, err := e.base.RangeRead(r.ctx, http_range.Range{Start: start, Length: end - start})
+	var lastErr error
+	for attempt := 0; attempt <= archivePlainFetchRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+		}
+		started := time.Now()
+		lastErr = r.fetchOnce(e, start, end)
+		elapsed := time.Since(started).Round(time.Millisecond)
+		if lastErr == nil {
+			log.Debugf("archive plaintext fetch [%d,%d) ok in %s (attempt %d)",
+				start, end, elapsed, attempt)
+			return nil
+		}
+		log.Warnf("archive plaintext fetch [%d,%d) attempt %d failed after %s: %v",
+			start, end, attempt, elapsed, lastErr)
+	}
+	return lastErr
+}
+
+// fetchOnce 执行一次完整拉取：取 range reader → 读入内存 → 落稀疏文件。
+func (r *archivePlainRangeReader) fetchOnce(e *archivePlainEntry, start, end int64) error {
+	fetchCtx, cancel := backgroundFetchCtx(r.ctx)
+	defer cancel()
+	rc, err := e.base.RangeRead(fetchCtx, http_range.Range{Start: start, Length: end - start})
 	if err != nil {
 		return err
 	}
@@ -313,6 +357,25 @@ func (r *archivePlainRangeReader) fetchSegment(e *archivePlainEntry, start, end 
 }
 
 type chunkSegment struct{ start, end int64 }
+
+// splitLargeSegments 把超过 maxSize 的连续 segment 切成多段，让并发拉取真正生效。
+// 连续块合并后可能形成 40MB+ 单段，此时并发形同虚设，实测串行要 150s。
+func splitLargeSegments(segments []chunkSegment, maxSize int64) []chunkSegment {
+	if maxSize <= 0 {
+		return segments
+	}
+	out := make([]chunkSegment, 0, len(segments))
+	for _, s := range segments {
+		for s.end-s.start > maxSize {
+			out = append(out, chunkSegment{start: s.start, end: s.start + maxSize})
+			s.start += maxSize
+		}
+		if s.end > s.start {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Range) (io.ReadCloser, error) {
 	archivePlains.mu.Lock()
@@ -392,12 +455,29 @@ func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Ran
 					segments = append(segments, chunkSegment{cs, ce})
 				}
 			}
+			// 连续块合并后会形成 40MB+ 的巨段，必须再切成 4MiB 分片，
+			// 否则 8 并发只有一个 goroutine 在跑，实测串行拉整包要 150s。
+			segments = splitLargeSegments(segments, archivePlainMaxSegmentSize)
 			fetchErr := error(nil)
+			var fetchMu sync.Mutex
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, archivePlainFetchConcurrency)
 			for _, seg := range segments {
-				if fetchErr = r.fetchSegment(e, seg.start, seg.end); fetchErr != nil {
-					break
-				}
+				wg.Add(1)
+				go func(s chunkSegment) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					if err := r.fetchSegment(e, s.start, s.end); err != nil {
+						fetchMu.Lock()
+						if fetchErr == nil {
+							fetchErr = err
+						}
+						fetchMu.Unlock()
+					}
+				}(seg)
 			}
+			wg.Wait()
 			archivePlains.mu.Lock()
 			for _, idx := range claimed {
 				ch := e.inflight[idx]
@@ -459,9 +539,9 @@ func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Ran
 
 type archivePlainSection struct {
 	*io.SectionReader
-	file   *os.File
-	key    string
-	once   sync.Once
+	file *os.File
+	key  string
+	once sync.Once
 }
 
 func (s *archivePlainSection) Close() error {

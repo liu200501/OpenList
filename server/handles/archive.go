@@ -374,6 +374,34 @@ func ArchiveProxy(c *gin.Context) {
 	}
 }
 
+// archiveEarlyNotModified 在真正解压之前做 304 预检。
+//
+// 之前的顺序是先 ArchiveInternalExtract（可能耗时几十秒）再在 proxyInternalExtract
+// 里算 ETag 判 304，导致浏览器只是来问"变没变"也要完整解压一遍。
+// 这里用归档对象自身的 size+mtime（一次轻量 fs.Get 即可拿到，无需解压）作为身份，
+// 生成稳定 ETag：归档内容不变则 ETag 不变，浏览器可直接命中缓存。
+// 返回 true 表示已经写了 304 响应、调用方应立即返回。
+func archiveEarlyNotModified(c *gin.Context, archivePath, innerPath, password string) bool {
+	obj, err := fs.Get(c.Request.Context(), archivePath, &fs.GetArgs{NoLog: true})
+	if err != nil {
+		return false // 拿不到对象就不做预检，走原流程，避免误判
+	}
+	identity := c.Request.URL.Path + "|" + utils.FixAndCleanPath(innerPath) + "|" +
+		password + "|" + strconv.FormatInt(obj.GetSize(), 10) + "|" +
+		strconv.FormatInt(obj.ModTime().UnixNano(), 10)
+	sum := sha256.Sum256([]byte(identity))
+	etag := "\"" + hex.EncodeToString(sum[:]) + "\""
+	// 同步给 proxyInternalExtract 复用同一个 ETag，避免两次解压判断不一致。
+	c.Set("archiveExtractETag", etag)
+	if c.Request.Header.Get("If-None-Match") == etag {
+		c.Header("Cache-Control", "public, max-age=1800")
+		c.Header("ETag", etag)
+		c.Status(http.StatusNotModified)
+		return true
+	}
+	return false
+}
+
 func proxyInternalExtract(c *gin.Context, rc io.ReadCloser, size int64, fileName string) {
 	defer func() {
 		if err := rc.Close(); err != nil {
@@ -384,9 +412,15 @@ func proxyInternalExtract(c *gin.Context, rc io.ReadCloser, size int64, fileName
 	// 这里允许浏览器在同样时长内复用响应，避免切图时反复发起 /ae 请求。
 	// ETag 由稳定的归档身份（URL 路径 + inner/pass 参数）+ 大小生成，内容不变时可拿 304。
 	// 刻意不含 sign：签名带时间戳，会让 ETag 每次都变，失去 304 的意义。
-	identity := c.Request.URL.Path + "|" + c.Query("inner") + "|" + c.Query("pass") + "|" + fileName
-	sum := sha256.Sum256([]byte(identity + "|" + strconv.FormatInt(size, 10)))
-	etag := "\"" + hex.EncodeToString(sum[:]) + "\""
+	var etag string
+	if v, ok := c.Get("archiveExtractETag"); ok {
+		etag, _ = v.(string)
+	}
+	if etag == "" {
+		identity := c.Request.URL.Path + "|" + c.Query("inner") + "|" + c.Query("pass") + "|" + fileName
+		sum := sha256.Sum256([]byte(identity + "|" + strconv.FormatInt(size, 10)))
+		etag = "\"" + hex.EncodeToString(sum[:]) + "\""
+	}
 	headers := map[string]string{
 		"Referrer-Policy": "no-referrer",
 		"Cache-Control":   "public, max-age=1800",
@@ -408,6 +442,10 @@ func ArchiveInternalExtract(c *gin.Context) {
 	archiveRawPath := c.Request.Context().Value(conf.PathKey).(string)
 	innerPath := utils.FixAndCleanPath(c.Query("inner"))
 	password := c.Query("pass")
+	// 解压前先做 304 预检：浏览器只是问"变没变"时无需解压整个归档。
+	if archiveEarlyNotModified(c, archiveRawPath, innerPath, password) {
+		return
+	}
 	rc, size, err := fs.ArchiveInternalExtract(c.Request.Context(), archiveRawPath, model.ArchiveInnerArgs{
 		ArchiveArgs: model.ArchiveArgs{
 			LinkArgs: model.LinkArgs{
