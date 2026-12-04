@@ -63,7 +63,9 @@ func (f *WrapFile) SetPassword(password string) {
 }
 
 func makePart(ss *stream.SeekableStream) (zip.SizeReaderAt, error) {
-	ra, err := stream.NewReadAtSeeker(ss, 0)
+	// forceRange=true：避免 offset=0 走无界顺序流（Length=-1），
+	// 否则 crypt+远端盘上读首图会把整个压缩包拉下来。
+	ra, err := stream.NewReadAtSeeker(ss, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +85,8 @@ func (z *Zip) getReader(ss []*stream.SeekableStream) (*zip.Reader, error) {
 		}
 		return zip.NewMultipartReader(ras)
 	} else {
-		reader, err := stream.NewMultiReaderAt(ss)
+		// 单卷 zip 也强制有界 range：首图/中央目录读取应只拉所需块，不拉整包。
+		reader, err := stream.NewMultiReaderAt(ss, true)
 		if err != nil {
 			return nil, err
 		}

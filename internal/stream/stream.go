@@ -498,26 +498,31 @@ func NewReadAtSeeker(ss *SeekableStream, offset int64, forceRange ...bool) (mode
 		ss:        ss,
 		masterOff: offset,
 	}
-	if offset != 0 || utils.IsBool(forceRange...) {
-		if offset < 0 || offset > ss.GetSize() {
-			return nil, errors.New("offset out of range")
-		}
+	if offset < 0 || offset > ss.GetSize() {
+		return nil, errors.New("offset out of range")
+	}
+	if offset != 0 {
+		// offset!=0 保持 eager：调用方明确从该点顺序读，预先建立一个 reader。
 		reader, err := r.getReaderAtOffset(offset, 0)
 		if err != nil {
 			return nil, err
 		}
 		r.readers.store(offset, reader)
-	} else {
-		// Borrow the stream without closing it when a cached reader is discarded.
+	} else if !utils.IsBool(forceRange...) {
+		// 非 forceRange 的 offset=0：借用整个顺序流（供顺序读复用）。
+		// 该 reader 不被 Close，以避免缓存丢弃时关闭底层流。
 		r.readers.store(0, struct{ io.Reader }{ss})
 	}
+	// forceRange + offset==0：不预建 reader，ReadAt 时按需发有界 range。
+	// 这样 archive/meta 构造 readerAt 时不会 eager 拉 MaxBlockLimit（64MiB）
+	// 的无用数据，只读 zip 初始化真正需要的尾部中央目录。
 	return r, nil
 }
 
-func NewMultiReaderAt(ss []*SeekableStream) (readerutil.SizeReaderAt, error) {
+func NewMultiReaderAt(ss []*SeekableStream, forceRange ...bool) (readerutil.SizeReaderAt, error) {
 	readers := make([]readerutil.SizeReaderAt, 0, len(ss))
 	for _, s := range ss {
-		ra, err := NewReadAtSeeker(s, 0)
+		ra, err := NewReadAtSeeker(s, 0, forceRange...)
 		if err != nil {
 			return nil, err
 		}
@@ -543,10 +548,15 @@ func (r *RangeReadReadAtSeeker) getReaderAtOffset(off int64, minLen int64) (io.R
 	}
 	// 只请求有界的长度，不要 Length=-1（读到文件尾）。
 	// 归档内随机读取（如 ZIP 中央目录 / 成员解压）会频繁跳读；若每次都读到
-	// EOF，在 crypt + 移动云盘链路上会反复拉取整个压缩包。钳制到 MaxBlockLimit
-	// 既能覆盖 takeBest 的 4MiB 复用窗口，又不会浪费带宽。
+	// EOF，在 crypt + 移动云盘链路上会反复拉取整个压缩包。
+	// 默认上限再钳到 16MiB：触发读取的 minLen 常常只有几十字节（如 zip local
+	// header 的 30 字节），若按 MaxBlockLimit（实测 64MiB）预取，首图阶段会
+	// 白拉 60MiB 无用块。16MiB 仍覆盖 takeBest 的 4MiB 复用窗口与顺序读复用。
+	const maxDefaultRange = 16 << 20
 	length := int64(conf.MaxBlockLimit)
-	if length <= 0 {
+	if length > maxDefaultRange {
+		length = maxDefaultRange
+	} else if length <= 0 {
 		length = int64(utils.MB)
 	}
 	// 单次读取比上限还大时必须整体满足，否则 ReadFull 会得到错误的 EOF。
