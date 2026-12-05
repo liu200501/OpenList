@@ -51,6 +51,12 @@ var (
 	// 单个压缩包超过该大小不建明文块缓存（稀疏文件占用大、收益下降），
 	// 退回原有「单图解压缓存」链路。
 	archivePlainMaxFileSize int64 = 512 * 1024 * 1024 // 512 MiB
+	// archivePlainPrefetchChunks 是读取一个 range 后，后台顺序预取的后续明文块数。
+	// 查看当前块时提前拉好下一块，翻到新块时直接命中本地缓存，不必临到跟前
+	// 才等远端 139 拉取。1MiB 块约装 2 张图，16 块≈16MiB≈前 32 张，能覆盖一段
+	// 连续翻页；再大则后台拉取与前台请求争抢 139 带宽、且稀疏文件占用上升。
+	// 用变量便于单测禁用（设为 0）。
+	archivePlainPrefetchChunks = 16
 )
 
 type archivePlainEntry struct {
@@ -358,6 +364,110 @@ func (r *archivePlainRangeReader) fetchOnce(e *archivePlainEntry, start, end int
 
 type chunkSegment struct{ start, end int64 }
 
+// fetchChunks 拉取指定的块索引集合：合并连续块、切分巨段、并发拉取、写稀疏文件，
+// 并把结果标记到 e.chunks。被前台 RangeRead 与后台顺序预取共用。
+// 返回时已更新 inflight（删除本次 claimed 的项并 close 通道）。
+// 调用方需保证 idxs 已按升序排列且本次已登记为 inflight；函数内部不加锁操作 claimed，
+// 但在更新 e.chunks/inflight 时会加锁。
+func (r *archivePlainRangeReader) fetchChunks(e *archivePlainEntry, idxs []int) error {
+	if len(idxs) == 0 {
+		return nil
+	}
+	// 合并连续块，减少远端请求次数；idxs 由小到大生成，天然有序。
+	var segments []chunkSegment
+	for _, idx := range idxs {
+		cs := int64(idx) * archivePlainChunkSize
+		ce := cs + archivePlainChunkSize
+		if ce > e.size {
+			ce = e.size
+		}
+		if n := len(segments); n > 0 && segments[n-1].end == cs {
+			segments[n-1].end = ce
+		} else {
+			segments = append(segments, chunkSegment{cs, ce})
+		}
+	}
+	// 连续块合并后会形成 40MB+ 的巨段，必须再切成 4MiB 分片，
+	// 否则 8 并发只有一个 goroutine 在跑，实测串行拉整包要 150s。
+	segments = splitLargeSegments(segments, archivePlainMaxSegmentSize)
+	fetchErr := error(nil)
+	var fetchMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, archivePlainFetchConcurrency)
+	for _, seg := range segments {
+		wg.Add(1)
+		go func(s chunkSegment) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := r.fetchSegment(e, s.start, s.end); err != nil {
+				fetchMu.Lock()
+				if fetchErr == nil {
+					fetchErr = err
+				}
+				fetchMu.Unlock()
+			}
+		}(seg)
+	}
+	wg.Wait()
+	archivePlains.mu.Lock()
+	for _, idx := range idxs {
+		ch := e.inflight[idx]
+		if fetchErr == nil {
+			e.chunks[idx] = true
+		}
+		delete(e.inflight, idx)
+		if ch != nil {
+			close(ch)
+		}
+	}
+	e.expiresAt = time.Now().Add(archivePlainTTL)
+	archivePlains.mu.Unlock()
+	return fetchErr
+}
+
+// prefetchNextChunks 在当前读取位置之后，后台顺序预取若干块。
+// 目的：查看当前块时提前把后续块拉好，翻到新块时直接命中本地缓存。
+// 每次翻页都会调用，窗口始终领先当前位置 N 块；已缓存或已在 inflight 的块
+// 自动跳过，因此重复调用不会重复拉取，只会把新进入窗口的块补进来。
+// 预取失败静默（前台读取不受影响）。
+func (r *archivePlainRangeReader) prefetchNextChunks(e *archivePlainEntry, last int64) {
+	if archivePlainPrefetchChunks <= 0 {
+		return
+	}
+	totalChunks := int64(len(e.chunks))
+	start := int(last) + 1
+	end := start + archivePlainPrefetchChunks - 1
+	if int64(end) >= totalChunks {
+		end = int(totalChunks) - 1
+	}
+	if start > end {
+		return
+	}
+	archivePlains.mu.Lock()
+	// 登记窗口内尚未缓存、且未在拉取的块；其余自动跳过。
+	var idxs []int
+	for c := start; c <= end; c++ {
+		if e.chunks[c] {
+			continue
+		}
+		if _, waiting := e.inflight[c]; waiting {
+			continue
+		}
+		ch := make(chan struct{})
+		e.inflight[c] = ch
+		idxs = append(idxs, c)
+	}
+	archivePlains.mu.Unlock()
+
+	if len(idxs) == 0 {
+		return
+	}
+	go func() {
+		_ = r.fetchChunks(e, idxs)
+	}()
+}
+
 // splitLargeSegments 把超过 maxSize 的连续 segment 切成多段，让并发拉取真正生效。
 // 连续块合并后可能形成 40MB+ 单段，此时并发形同虚设，实测串行要 150s。
 func splitLargeSegments(segments []chunkSegment, maxSize int64) []chunkSegment {
@@ -441,59 +551,9 @@ func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Ran
 		archivePlains.mu.Unlock()
 
 		if len(claimed) > 0 {
-			// 合并连续块，减少远端请求次数；claimed 由小到大生成，天然有序。
-			var segments []chunkSegment
-			for _, idx := range claimed {
-				cs := int64(idx) * archivePlainChunkSize
-				ce := cs + archivePlainChunkSize
-				if ce > e.size {
-					ce = e.size
-				}
-				if n := len(segments); n > 0 && segments[n-1].end == cs {
-					segments[n-1].end = ce
-				} else {
-					segments = append(segments, chunkSegment{cs, ce})
-				}
-			}
-			// 连续块合并后会形成 40MB+ 的巨段，必须再切成 4MiB 分片，
-			// 否则 8 并发只有一个 goroutine 在跑，实测串行拉整包要 150s。
-			segments = splitLargeSegments(segments, archivePlainMaxSegmentSize)
-			fetchErr := error(nil)
-			var fetchMu sync.Mutex
-			var wg sync.WaitGroup
-			sem := make(chan struct{}, archivePlainFetchConcurrency)
-			for _, seg := range segments {
-				wg.Add(1)
-				go func(s chunkSegment) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					if err := r.fetchSegment(e, s.start, s.end); err != nil {
-						fetchMu.Lock()
-						if fetchErr == nil {
-							fetchErr = err
-						}
-						fetchMu.Unlock()
-					}
-				}(seg)
-			}
-			wg.Wait()
-			archivePlains.mu.Lock()
-			for _, idx := range claimed {
-				ch := e.inflight[idx]
-				if fetchErr == nil {
-					e.chunks[idx] = true
-				}
-				delete(e.inflight, idx)
-				if ch != nil {
-					close(ch)
-				}
-			}
-			e.expiresAt = time.Now().Add(archivePlainTTL)
-			archivePlains.mu.Unlock()
-			if fetchErr != nil {
+			if err := r.fetchChunks(e, claimed); err != nil {
 				release()
-				return nil, fetchErr
+				return nil, err
 			}
 		}
 
@@ -519,6 +579,8 @@ func (r *archivePlainRangeReader) RangeRead(_ context.Context, hr http_range.Ran
 		}
 		archivePlains.mu.Unlock()
 		if ready {
+			// 每次读取（含缓存命中）都向前滑动预取窗口，翻到新块时直接命中。
+			r.prefetchNextChunks(e, last)
 			break
 		}
 	}

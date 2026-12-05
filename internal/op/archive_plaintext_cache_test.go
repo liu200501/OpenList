@@ -36,8 +36,11 @@ func resetArchivePlainStore(t *testing.T) {
 	t.Helper()
 	archivePlains.mu.Lock()
 	oldEntries, oldBytes, oldChunk := archivePlains.entries, archivePlains.bytes, archivePlainChunkSize
+	oldPrefetch := archivePlainPrefetchChunks
 	archivePlains.entries = make(map[string]*archivePlainEntry)
 	archivePlains.bytes = 0
+	// 默认禁用后台预取，避免干扰"只拉请求块"类断言；专门测试自行开启。
+	archivePlainPrefetchChunks = 0
 	archivePlains.mu.Unlock()
 	t.Cleanup(func() {
 		var cleanups []archivePlainCleanup
@@ -47,6 +50,7 @@ func resetArchivePlainStore(t *testing.T) {
 		}
 		archivePlains.entries, archivePlains.bytes = oldEntries, oldBytes
 		archivePlainChunkSize = oldChunk
+		archivePlainPrefetchChunks = oldPrefetch
 		archivePlains.mu.Unlock()
 		applyArchivePlainCleanups(cleanups)
 	})
@@ -143,6 +147,52 @@ func TestArchivePlainRangeReaderConcurrentSingleflight(t *testing.T) {
 	}
 	if calls := base.calls.Load(); calls != 1 {
 		t.Fatalf("base RangeRead calls = %d, want 1", calls)
+	}
+}
+
+// 读取当前块后，后台应顺序预取后续块，使翻到新块时直接命中（不再访问底层）。
+func TestArchivePlainPrefetchNextChunks(t *testing.T) {
+	resetArchivePlainStore(t)
+	archivePlainChunkSize = 4
+	archivePlainPrefetchChunks = 2
+	// 8 块，每块 4 字节。
+	data := []byte("0123456789abcdefghijklmnopqrstuv")
+	e, _ := newTestEntry(t, data, archivePlainChunkSize)
+
+	// 读块 0（range 0+4），应顺带预取块 1、2。
+	got := readAllRange(t, "test", 0, 4)
+	if string(got) != "0123" {
+		t.Fatalf("got %q want 0123", got)
+	}
+	// 等后台预取完成（块 1、2 变 true）。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		archivePlains.mu.Lock()
+		done := e.chunks[1] && e.chunks[2]
+		archivePlains.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	archivePlains.mu.Lock()
+	prefetched := e.chunks[1] && e.chunks[2]
+	archivePlains.mu.Unlock()
+	if !prefetched {
+		t.Fatalf("prefetch did not fill chunks 1,2")
+	}
+	// 此时读块 1 应来自缓存：数据正确，且不会重复拉取块 1 本身。
+	// 注意：窗口会随本次读取前移、可能新增块 3 的预取请求，故不断言总调用数不变；
+	// 改为确认块 1 已标记为已缓存、且读取返回正确数据。
+	got = readAllRange(t, "test", 4, 4)
+	if string(got) != "4567" {
+		t.Fatalf("got %q want 4567", got)
+	}
+	archivePlains.mu.Lock()
+	chunk1Cached := e.chunks[1]
+	archivePlains.mu.Unlock()
+	if !chunk1Cached {
+		t.Fatalf("chunk 1 not cached")
 	}
 }
 
