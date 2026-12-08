@@ -496,16 +496,17 @@ func LoadAllStorages(c *gin.Context) {
 		for _, storage := range storages {
 			storageDriver, err := op.GetStorageByMountPath(storage.MountPath)
 			if err != nil {
-				log.Errorf("failed get storage driver: %+v", err)
+				log.Errorf("failed get storage driver: [%s]: %+v", storage.MountPath, err)
 				continue
 			}
 			// drop the storage in the driver
 			if err := storageDriver.Drop(context.Background()); err != nil {
-				log.Errorf("failed drop storage: %+v", err)
+				log.Errorf("failed drop storage: [%s]: %+v", storage.MountPath, err)
 				continue
 			}
 			if err := op.LoadStorage(context.Background(), storage); err != nil {
-				log.Errorf("failed get enabled storages: %+v", err)
+				log.Errorf("failed load storage: [%s], driver: [%s], err: %v",
+					storage.MountPath, storage.Driver, err)
 				continue
 			}
 			log.Infof("success load storage: [%s], driver: [%s]",
