@@ -115,6 +115,7 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 			if errors.As(err, &statusCode) {
 				code = int(statusCode)
 			}
+			log.Warnf("ServeHTTP openRange failed. path: %s, range: %+v, code: %d, err: %+v", r.URL.Path, http_range.Range{Length: -1}, code, err)
 			http.Error(w, err.Error(), code)
 			return nil
 		}
@@ -139,6 +140,7 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 			if errors.As(err, &statusCode) {
 				code = int(statusCode)
 			}
+			log.Warnf("ServeHTTP openRange failed. path: %s, range: %+v, code: %d, err: %+v", r.URL.Path, ra, code, err)
 			http.Error(w, err.Error(), code)
 			return nil
 		}

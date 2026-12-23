@@ -413,7 +413,10 @@ func (d *Crypt) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (
 		size:      plainSize,
 		modTime:   file.ModTime().UnixNano(),
 	}
-	cachedRR := cachedBlockRangeReader(cacheKey, decryptedRR, plainSize)
+	// 仅视频走分段 + 流式块读取：播放器常请求整文件 Range，若合并成单个
+	// 巨型远端请求会拖到起播超时；图片/压缩包保持原有合并策略不变。
+	isVideo := utils.GetFileType(file.GetName()) == conf.VIDEO
+	cachedRR := cachedBlockRangeReader(cacheKey, decryptedRR, plainSize, isVideo)
 	return &model.Link{
 		RangeReader:      cachedRR,
 		SyncClosers:      utils.NewSyncClosers(remoteLink),

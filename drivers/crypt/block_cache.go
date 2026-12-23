@@ -137,6 +137,10 @@ func (c *cryptBlockCache) lruMoveToFront(e *cryptBlockCacheEntry) {
 const (
 	prefetchHeadBytes = 8 << 20 // 首部预取 8MB
 	prefetchTailBytes = 1 << 20 // 尾部预取 1MB（MP4 moov 常在末尾）
+	// 视频专用：把连续缺失块合并请求限制在 4MiB 以内，并流式返回，
+	// 避免播放器请求整文件 Range（如 bytes=0-，169MB）时合成单个巨型
+	// 远端 RangeRead、等整文件下载完才填缓存，导致起播超时后被判 416。
+	videoFetchRunMaxBytes int64 = 4 << 20
 )
 
 // prefetchBlocks 后台预取首/尾若干块。
@@ -144,7 +148,7 @@ const (
 // 注意：这里必须走 fetchMissingRuns 的合并请求路径，不能逐块 RangeRead。
 // 逐块预取 8MiB 会产生 128 次串行 HTTP 往返，既慢又会和前台的首段请求
 // 争抢同一 singleflight key，实测把压缩包首图拖到 14 秒以上。
-func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size int64) {
+func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size, maxRunBytes int64) {
 	prefetch := func(start, end int64) {
 		if end > size {
 			end = size
@@ -154,7 +158,7 @@ func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size int64) {
 		}
 		firstIdx := start / cryptBlockSize
 		lastIdx := (end - 1) / cryptBlockSize
-		fetchMissingRuns(key, base, size, firstIdx, lastIdx)
+		fetchMissingRuns(key, base, size, firstIdx, lastIdx, maxRunBytes)
 	}
 	go func() {
 		// 首部 8MB：播放器 probe/moov/首帧通常都在这里。
@@ -172,10 +176,14 @@ func prefetchBlocks(key cryptBlockKey, base model.RangeReaderIF, size int64) {
 
 // cachedBlockRangeReader 用块缓存包住解密 RangeReader。
 // base 是 crypt.Link 里已经解密好的 RangeReader。
-func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size int64) model.RangeReaderIF {
+func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size int64, isVideo bool) model.RangeReaderIF {
 	var once sync.Once
+	var maxRunBytes int64
+	if isVideo {
+		maxRunBytes = videoFetchRunMaxBytes
+	}
 	return stream.RangeReaderFunc(func(ctx context.Context, hr http_range.Range) (io.ReadCloser, error) {
-		once.Do(func() { prefetchBlocks(key, base, size) })
+		once.Do(func() { prefetchBlocks(key, base, size, maxRunBytes) })
 		start := hr.Start
 		if start < 0 {
 			start = 0
@@ -191,10 +199,30 @@ func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size in
 		firstBlock := start / cryptBlockSize
 		lastBlock := (end - 1) / cryptBlockSize
 
+		if isVideo {
+			// 只同步预拉取起始的一段（≤4MiB），让首字节尽快返回；
+			// 其余块由流式 reader 按需分段拉取，不再阻塞整个 Range 请求。
+			syncEnd := firstBlock + videoFetchRunMaxBytes/cryptBlockSize - 1
+			if syncEnd > lastBlock {
+				syncEnd = lastBlock
+			}
+			fetchMissingRuns(key, base, size, firstBlock, syncEnd, maxRunBytes)
+			return &cryptBlockStreamReader{
+				ctx:      ctx,
+				key:      key,
+				base:     base,
+				size:     size,
+				maxRun:   maxRunBytes,
+				pos:      start,
+				end:      end,
+				lastBlock: lastBlock,
+			}, nil
+		}
+
 		// 先把连续缺失的块合并成较大的远端 Range 一次拉完，避免逐块 64KiB
 		// 串行请求。压缩包/大文件顺序读取时，逐块请求会产生上百次 HTTP 往返
 		// （实测读 4MiB = 64 次请求，每段要 11~16 秒），合并后次数下降到个位数。
-		fetchMissingRuns(key, base, size, firstBlock, lastBlock)
+		fetchMissingRuns(key, base, size, firstBlock, lastBlock, 0)
 
 		buf := make([]byte, 0, length)
 		for idx := firstBlock; idx <= lastBlock; idx++ {
@@ -250,6 +278,61 @@ func cachedBlockRangeReader(key cryptBlockKey, base model.RangeReaderIF, size in
 	})
 }
 
+// cryptBlockStreamReader 按块流式读取视频 Range：读到缺失块时只拉一小段
+// （≤4MiB）并立即写缓存，不一次性组装整个请求长度的缓冲区。
+type cryptBlockStreamReader struct {
+	ctx       context.Context
+	key       cryptBlockKey
+	base      model.RangeReaderIF
+	size      int64
+	maxRun    int64
+	pos       int64
+	end       int64
+	lastBlock int64
+}
+
+func (r *cryptBlockStreamReader) Read(p []byte) (int, error) {
+	if r.pos >= r.end {
+		return 0, io.EOF
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	idx := r.pos / cryptBlockSize
+	blockStart := idx * cryptBlockSize
+	lo := r.pos - blockStart
+	if _, ok := blockCacheGet(r.key, idx); !ok {
+		segEnd := idx + r.maxRun/cryptBlockSize - 1
+		if segEnd > r.lastBlock {
+			segEnd = r.lastBlock
+		}
+		fetchMissingRuns(r.key, r.base, r.size, idx, segEnd, r.maxRun)
+	}
+	block, ok := blockCacheGet(r.key, idx)
+	if !ok {
+		return 0, io.ErrUnexpectedEOF
+	}
+	hi := int64(len(block))
+	if hi > cryptBlockSize {
+		hi = cryptBlockSize
+	}
+	if hi > r.end-blockStart {
+		hi = r.end - blockStart
+	}
+	available := hi - lo
+	if available <= 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if int64(len(p)) < available {
+		available = int64(len(p))
+	}
+	n := copy(p, block[lo:lo+available])
+	r.pos += int64(n)
+	return n, nil
+}
+
+func (r *cryptBlockStreamReader) Close() error { return nil }
+
 // keyString 生成块级 singleflight key。
 func keyString(k cryptBlockKey, idx int64) string {
 	return strconv.FormatUint(uint64(k.storageID), 10) + "|" + k.path + "|" +
@@ -258,13 +341,21 @@ func keyString(k cryptBlockKey, idx int64) string {
 }
 
 // fetchMissingRuns 扫描 [firstBlock, lastBlock] 区间内所有未缓存的块，把连续缺失的
-// 块合并成一次远端 RangeRead，拉回来后再按 64KiB 拆开写入块缓存。
+// 块合并成远端 RangeRead，拉回来后再按 64KiB 拆开写入块缓存。
+// maxRunBytes > 0 时，单段合并长度不超过该值（视频场景避免巨型 Range）。
 //
 // 动机：原有逻辑对每个块单独 RangeRead，读 4MiB 需要 64 次串行 HTTP 往返；
 // 在 139 这类高延迟直链上单次约 200ms，累计就是 11~16 秒。合并后同样 4MiB
 // 只需 1 次请求，往返开销从 O(块数) 降到 O(连续段数)。
-func fetchMissingRuns(key cryptBlockKey, base model.RangeReaderIF, size, firstBlock, lastBlock int64) {
+func fetchMissingRuns(key cryptBlockKey, base model.RangeReaderIF, size, firstBlock, lastBlock, maxRunBytes int64) {
 	idx := firstBlock
+	maxRunBlocks := int64(0)
+	if maxRunBytes > 0 {
+		maxRunBlocks = maxRunBytes / cryptBlockSize
+		if maxRunBlocks < 1 {
+			maxRunBlocks = 1
+		}
+	}
 	for idx <= lastBlock {
 		// 跳过已缓存的块，找到缺失起点。
 		if _, ok := blockCacheGet(key, idx); ok {
@@ -278,6 +369,9 @@ func fetchMissingRuns(key cryptBlockKey, base model.RangeReaderIF, size, firstBl
 				break
 			}
 			idx++
+			if maxRunBlocks > 0 && idx-runStart+1 >= maxRunBlocks {
+				break
+			}
 		}
 		runEnd := idx // 含
 
